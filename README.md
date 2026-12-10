@@ -21,6 +21,9 @@ current -> generated/<sha> 原子切换点（不进 git）
 - 准入：frontmatter、gitleaks、危险命令/绝对路径/密钥扫描、`used_by>=2`、总数上限 30。
 - 分发：canonical → 各 Orca bot home 的 `skills/`（Orca 再链到该 bot 的 `.claude/.agents`）；
   Hermes 用 `skills.external_dirs` 指 `current`。
+- Pi 把 bot home 的 `.agents/skills` 当作受信任的项目资源；本机在
+  `~/.pi/agent/trust.json` 只信任父目录 `~/.orca/bots`，因此现有和未来 bot
+  都能发现共享技能，同时普通仓库仍需逐项信任。
 - 不写 owner 级 `~/.claude/skills`、`~/.codex/skills`、`~/.agents/skills`。
 - MCP 写面：`orca bot tools add --bot`、Hermes `config.yaml` 受管段、Codex TOML、Pi JSON；
   owner 级配置只 check 不写。密钥放仓外 `~/.config/agents-secrets/`。
