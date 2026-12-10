@@ -1,0 +1,5 @@
+generated/
+current
+__pycache__/
+*.pyc
+secrets.env
