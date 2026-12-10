@@ -54,7 +54,8 @@ bin/agents-shared check --json    # 机器可读 JSON（含 summary / findings /
 | `--orca <path>` | `orca` 可执行文件（默认：`$ORCA_CLI_COMMAND` 或 `orca`） |
 | `--timeout <秒>` | 单次 `orca bot tools` 超时（默认 30） |
 
-退出码：**0** 无漂移，**1** 有漂移，**2** 有数据源读取失败（此时结论不完整）。
+退出码：**0** 无漂移，**1** 有漂移，**2** 有数据源读取失败或注册表本身非法
+（同名映射到多个 endpoint、name+endpoint 完全重复的条目都会让注册表判定为非法）。
 
 #### 数据源
 
@@ -99,6 +100,19 @@ risk = "low"
 ```
 
 空注册表（`mcp/` 为空）是合法状态，此时所有实际部署都会被报成「未登记」。
+
+同名异 endpoint、name+fingerprint 完全重复的条目会让注册表判定为非法，报 error 并退出 2，
+而不是降级成 warning / 漂移项。
+
+### 已知限制（v1）
+
+- `expect_sha256` 钉的是 **endpoint 指纹**（URL，或 `command+args` 的 sha256），
+  **不是 MCP 二进制文件本身的哈希**；它用于发现 endpoint 漂移，不能验证可执行文件内容。
+- `orca bot tools` 的 inherited 条目只有名字，endpoint 是从其 `detail` 推断的；
+  `command` 的 `args` 无法可靠恢复，推断失败时会回退到按名称匹配（报告中标记 `unknown`）。
+  新增 bot 或出现同名不同 endpoint 时，应以显式注册项为准，不要依赖推断。
+- `health` 字段当前只解析并透传到 JSON，**不会**主动启动 MCP 做 `tools/list` 探活
+  （只读、不联网、不拉起进程）；健康信息只来自 `orca bot tools` 的 `result.problems`。
 
 ### 测试
 

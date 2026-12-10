@@ -476,6 +476,97 @@ class RegistryEntryTest(CheckTestCase):
         self.assertEqual(result.exit_code, 2)
         self.assertTrue(any(e["source"] == "registry:bad.toml" for e in result.errors))
 
+    def test_same_name_with_two_endpoints_is_registry_error(self):
+        self.fx.registry(
+            "alpha.toml",
+            """
+            name = "alpha"
+            transport = "http"
+            url = "http://127.0.0.1:9177/mcp"
+            agents = ["pi"]
+            enabled_tools = []
+            version = "1.0.0"
+            risk = "low"
+            """,
+        )
+        self.fx.registry(
+            "alpha-other.toml",
+            """
+            name = "alpha"
+            transport = "http"
+            url = "http://127.0.0.1:9177/mcp/other"
+            agents = ["pi"]
+            enabled_tools = []
+            version = "1.0.0"
+            risk = "low"
+            """,
+        )
+
+        result = self.fx.run()
+
+        self.assertEqual(result.exit_code, 2)
+        errors = [e for e in result.errors if e["source"].startswith("registry:")]
+        self.assertEqual(len(errors), 1, result.errors)
+        self.assertIn("maps to several endpoints", errors[0]["message"])
+        # Only the first entry survives; the conflicting one is not silently
+        # treated as a valid registered-but-not-deployed entry.
+        self.assertEqual([e.name for e in result.registry], ["alpha"])
+
+    def test_exact_duplicate_registry_entry_is_error(self):
+        body = """
+            name = "alpha"
+            transport = "http"
+            url = "http://127.0.0.1:9177/mcp"
+            agents = ["pi"]
+            enabled_tools = []
+            version = "1.0.0"
+            risk = "low"
+            """
+        self.fx.registry("alpha.toml", body)
+        self.fx.registry("alpha-copy.toml", body)
+
+        result = self.fx.run()
+
+        self.assertEqual(result.exit_code, 2)
+        errors = [e for e in result.errors if e["source"].startswith("registry:")]
+        self.assertEqual(len(errors), 1, result.errors)
+        self.assertIn("duplicate registry entry", errors[0]["message"])
+        self.assertEqual(len(result.registry), 1)
+
+    def test_same_name_and_endpoint_under_two_names_is_still_a_warning(self):
+        # Different names sharing one endpoint is a drift finding, not a
+        # malformed registry: duplication detection is by fingerprint.
+        self.fx.registry(
+            "alpha.toml",
+            """
+            name = "alpha"
+            transport = "http"
+            url = "http://127.0.0.1:9177/mcp"
+            agents = ["pi"]
+            enabled_tools = []
+            version = "1.0.0"
+            risk = "low"
+            """,
+        )
+        self.fx.registry(
+            "beta.toml",
+            """
+            name = "beta"
+            transport = "http"
+            url = "http://127.0.0.1:9177/mcp"
+            agents = ["pi"]
+            enabled_tools = []
+            version = "1.0.0"
+            risk = "low"
+            """,
+        )
+
+        result = self.fx.run()
+
+        self.assertEqual(result.exit_code, 1)
+        self.assertEqual(result.errors, [])
+        self.assertEqual(len(self.findings(result, "duplicate_endpoint")), 1)
+
 
 class OrcaProblemsTest(CheckTestCase):
     def test_orca_problems_become_health_findings(self):

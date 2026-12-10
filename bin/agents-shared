@@ -340,6 +340,8 @@ def load_registry(mcp_dir: Path, diag: Diagnostics) -> list[RegistryEntry]:
         diag.warn("registry", f"no registry directory at {mcp_dir}; treating as empty")
         return []
     entries: list[RegistryEntry] = []
+    by_name: dict[str, RegistryEntry] = {}
+    by_pair: dict[tuple[str, str], RegistryEntry] = {}
     for path in sorted(mcp_dir.glob("*.toml")):
         try:
             doc = tomllib.loads(path.read_text(encoding="utf-8"))
@@ -347,18 +349,30 @@ def load_registry(mcp_dir: Path, diag: Diagnostics) -> list[RegistryEntry]:
             diag.error(f"registry:{path.name}", str(exc))
             continue
         entry = parse_registry_entry(path, doc, diag)
-        if entry is not None:
-            entries.append(entry)
-    seen: dict[tuple[str, str], str] = {}
-    for entry in entries:
-        key = (entry.name, entry.fingerprint)
-        if key in seen:
-            diag.warn(
+        if entry is None:
+            continue
+        pair = (entry.name, entry.fingerprint)
+        if pair in by_pair:
+            diag.error(
                 f"registry:{entry.file}",
-                f"duplicate entry {entry.name!r} (also in {seen[key]})",
+                f"duplicate registry entry name={entry.name!r} "
+                f"endpoint={_short_fingerprint(entry.fingerprint)} "
+                f"(also in {by_pair[pair].file})",
             )
-        else:
-            seen[key] = entry.file
+            continue
+        prior = by_name.get(entry.name)
+        if prior is not None:
+            diag.error(
+                f"registry:{entry.file}",
+                f"name {entry.name!r} maps to several endpoints: "
+                f"{prior.file}={_short_fingerprint(prior.fingerprint)} vs "
+                f"{entry.file}={_short_fingerprint(entry.fingerprint)}; "
+                "a registry name must map to exactly one endpoint",
+            )
+            continue
+        by_pair[pair] = entry
+        by_name[entry.name] = entry
+        entries.append(entry)
     return entries
 
 
