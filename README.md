@@ -19,11 +19,22 @@ current -> generated/<sha> 原子切换点（不进 git）
 - 单一 canonical 源、单一写入者；agent 不直接写别人的配置。
 - skill 先写自己 bot home 的 `skills/` 本地生效；值得共享才 `promote`。
 - 准入：frontmatter、gitleaks、危险命令/绝对路径/密钥扫描、`used_by>=2`、总数上限 30。
-- 分发：canonical → 各 Orca bot home 的 `skills/`（Orca 再链到该 bot 的 `.claude/.agents`）；
-  Hermes 用 `skills.external_dirs` 指 `current`。
-- Pi 把 bot home 的 `.agents/skills` 当作受信任的项目资源；本机在
-  `~/.pi/agent/trust.json` 只信任父目录 `~/.orca/bots`，因此现有和未来 bot
-  都能发现共享技能，同时普通仓库仍需逐项信任。
+- 分发不是单一写面：canonical 只写一处（各 bot home 的 `skills/`），但四家 agent
+  的原生发现入口不同，必须分别确认（2026-12-10 用各家 CLI 在 bot home 实测）：
+
+  | agent | 原生入口 | bot home 能否发现 | 本机状态 |
+  |---|---|---|---|
+  | Claude Code | `<bot home>/.claude/skills`（项目级） | 能 | Orca 自动建链，已验 |
+  | Codex | `<bot home>/.agents/skills`（项目级） | 能 | Orca 自动建链，已验 |
+  | Pi | 项目级 `.agents/skills`，但需项目受信任 | 信任后能 | `~/.pi/agent/trust.json` 信任父目录 `~/.orca/bots`，已验 |
+  | Hermes | 只认 `~/.hermes/skills` 与 `skills.external_dirs`，不看 bot home | 需配 `external_dirs` | 目前 `[]`，未生效 |
+
+- Pi 的 `.agents/skills` 只在项目级发现、遇 repo root 停；bot home 不是 git 仓，
+  所以必须靠信任文件放行。信任父目录 `~/.orca/bots` 一次覆盖现有与未来所有 bot，
+  比逐 bot 写 `settings.json` 的 skills 绝对路径更稳，也让普通仓库仍需逐项信任。
+  代价：bot home 下的 `.pi/settings.json`、`.pi/extensions` 也会一并受信。
+- Hermes 的 `find_project_root` 要求 `.git`，bot home 不是仓库，`skills trust` 不解决问题；
+  唯一入口是 `skills.external_dirs: ["<bot home>/skills"]`（实测指向该目录即能读到）。
 - 不写 owner 级 `~/.claude/skills`、`~/.codex/skills`、`~/.agents/skills`。
 - MCP 写面：`orca bot tools add --bot`、Hermes `config.yaml` 受管段、Codex TOML、Pi JSON；
   owner 级配置只 check 不写。密钥放仓外 `~/.config/agents-secrets/`。
