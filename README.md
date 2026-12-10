@@ -29,5 +29,96 @@ current -> generated/<sha> 原子切换点（不进 git）
 
 ## 当前阶段
 
-v1 只做只读 `check`：汇总各 bot/各配置的 MCP 与 skills 实际状态，与 `mcp/*.toml` 对比出漂移。
+v1 只做只读 `check`：汇总各 bot/各配置的 MCP 实际状态，与 `mcp/*.toml` 对比出漂移。
 canary 通过前不 `apply`。
+
+## 用法
+
+### `agents-shared check`
+
+只读检查：汇总本机每个 Orca bot 的 MCP 实际配置，与 `mcp/*.toml` 注册表对比，报告漂移。
+**不写入** `~/.codex/config.toml`、`~/.pi/agent/mcp.json`、`~/.hermes/config.yaml`、`~/.claude.json`
+或任何 bot 配置，不建软链，不联网。
+
+```sh
+bin/agents-shared check           # 人类可读表格 + 结论
+bin/agents-shared check --json    # 机器可读 JSON（含 summary / findings / observed / registry）
+```
+
+可选参数：
+
+| 参数 | 说明 |
+|---|---|
+| `--repo <dir>` | 仓库根目录（默认：脚本所在仓库） |
+| `--home <dir>` | 用户 home（默认：`$HOME`；测试时指向 fixture） |
+| `--orca <path>` | `orca` 可执行文件（默认：`$ORCA_CLI_COMMAND` 或 `orca`） |
+| `--timeout <秒>` | 单次 `orca bot tools` 超时（默认 30） |
+
+退出码：**0** 无漂移，**1** 有漂移，**2** 有数据源读取失败或注册表本身非法
+（同名映射到多个 endpoint、name+endpoint 完全重复的条目都会让注册表判定为非法）。
+
+#### 数据源
+
+- 对每个 bot 运行 `orca bot tools --bot "<name>" --json`，读 `result.own` / `result.inherited` / `result.problems`；
+- `~/.orca/bots/*/.orca/bot-tools.json`；
+- `~/.codex/config.toml` 的 `[mcp_servers]`；
+- `~/.pi/agent/mcp.json` 的 `mcpServers`；
+- `~/.hermes/config.yaml` 的 `mcp_servers`。
+
+bot 列表来自 `~/.orca/bots/*/bot.json`。缺失的配置文件只记为警告，不升级为读取失败。
+
+#### 漂移类型
+
+报告按 endpoint 指纹（`sha256`，URL 或 `command+args`，**不看名字**）归并，并区分：
+
+| 类型 | 含义 |
+|---|---|
+| 未登记 `unregistered` | 实际部署了，但注册表里没有这个 endpoint |
+| 已落地未登记 `deployed_unregistered` | 名字已登记，但实际 endpoint 指纹与注册表不一致 |
+| 只登记未落地 `registered_not_deployed` | 注册表有，实际没有任何 bot 部署 |
+| endpoint 重复 `duplicate_endpoint` | 同一 endpoint 指纹出现在多个名字下（注册表内或实际配置内） |
+| scope 不符 `scope_mismatch` | 注册表 `agents` 与实际部署的 agent 集合不一致 |
+| endpoint 哈希不符 `endpoint_hash_mismatch` | 实际指纹与注册表 `expect_sha256` 不一致 |
+| endpoint 冲突 `endpoint_conflict` | 同一名字在不同配置源里指向不同 endpoint |
+| 健康问题 `health_problem` | `orca bot tools` 的 `result.problems` 非空 |
+
+#### 注册表格式
+
+`mcp/<name>.toml`，一个 server 一个文件：
+
+```toml
+name = "yt-dev"
+transport = "stdio"            # stdio | http | sse | ws | streamable-http
+command = "/home/user/.hermes/bin/yt-dev-mcp"   # 或 url = "https://..."
+args = []                      # 可选
+agents = ["claude", "codex", "pi", "hermes"]    # 或 ["all"]
+enabled_tools = []
+version = "1.2.3"
+# expect_sha256 = "<64 位 hex>"  # 可选，钉死 endpoint 指纹
+risk = "low"
+# health = { ... }               # 可选，透传到 JSON 报告
+```
+
+空注册表（`mcp/` 为空）是合法状态，此时所有实际部署都会被报成「未登记」。
+
+同名异 endpoint、name+fingerprint 完全重复的条目会让注册表判定为非法，报 error 并退出 2，
+而不是降级成 warning / 漂移项。
+
+### 已知限制（v1）
+
+- `expect_sha256` 钉的是 **endpoint 指纹**（URL，或 `command+args` 的 sha256），
+  **不是 MCP 二进制文件本身的哈希**；它用于发现 endpoint 漂移，不能验证可执行文件内容。
+- `orca bot tools` 的 inherited 条目只有名字，endpoint 是从其 `detail` 推断的；
+  `command` 的 `args` 无法可靠恢复，推断失败时会回退到按名称匹配（报告中标记 `unknown`）。
+  新增 bot 或出现同名不同 endpoint 时，应以显式注册项为准，不要依赖推断。
+- `health` 字段当前只解析并透传到 JSON，**不会**主动启动 MCP 做 `tools/list` 探活
+  （只读、不联网、不拉起进程）；健康信息只来自 `orca bot tools` 的 `result.problems`。
+
+### 测试
+
+```sh
+python3 -m unittest discover -s tests
+```
+
+覆盖空注册表、endpoint 重复、scope 不符、配置读取失败，以及只读性（跑前后文件字节不变）。
+测试全部在临时目录里构造 fixture，不联网、不读真实 home。
