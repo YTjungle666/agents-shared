@@ -406,6 +406,7 @@ class Bot:
     agent: str
     home: Path
     bot_dir: str = ""
+    id: str | None = None
 
 
 @dataclass
@@ -418,6 +419,8 @@ class BotReport:
     problems: Any
     orca_ok: bool
     stale: bool = False
+    id: str | None = None
+    stale_reason: str | None = None
 
 
 def discover_bots(home: Path, diag: Diagnostics) -> list[Bot]:
@@ -446,7 +449,19 @@ def discover_bots(home: Path, diag: Diagnostics) -> list[Bot]:
             continue
         if agent not in KNOWN_AGENTS:
             diag.warn(source, f"unknown agent {agent!r}")
-        bots.append(Bot(name, agent, bot_json.parent, bot_dir=bot_json.parent.name))
+        bot_id = doc.get("id")
+        if not isinstance(bot_id, str) or not bot_id:
+            diag.warn(source, f"bot.json has no id; staleness cannot be checked by id")
+            bot_id = None
+        bots.append(
+            Bot(
+                name,
+                agent,
+                bot_json.parent,
+                bot_dir=bot_json.parent.name,
+                id=bot_id,
+            )
+        )
     names = [b.name for b in bots]
     for name in sorted({n for n in names if names.count(n) > 1}):
         diag.warn("bots", f"duplicate bot name {name!r}")
@@ -1073,43 +1088,79 @@ def collect_skills(
     return report
 
 
+def _run_orca_json(
+    orca_cmd: str, args: Sequence[str], timeout: float
+) -> Any:
+    """Run ``orca <args> --json`` and return the parsed payload.
+
+    The command exits non-zero for some JSON errors (e.g. an unknown bot), so
+    stdout is parsed before the exit code is judged.
+    """
+
+    cmd = [orca_cmd, *args]
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except FileNotFoundError as exc:
+        raise ReadError(f"orca executable not found: {orca_cmd}") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise ReadError(f"timed out after {timeout:g}s") from exc
+    except OSError as exc:
+        raise ReadError(f"could not run orca: {exc}") from exc
+    try:
+        payload = json.loads(proc.stdout) if proc.stdout.strip() else None
+    except json.JSONDecodeError as exc:
+        payload = None
+        parse_error: Exception | None = exc
+    else:
+        parse_error = None
+    if not isinstance(payload, dict):
+        detail = (proc.stderr or proc.stdout or "").strip()
+        if proc.returncode != 0:
+            raise ReadError(f"orca exited {proc.returncode}: {detail[:500]}")
+        if parse_error is not None:
+            raise ReadError(f"orca returned invalid JSON: {parse_error}")
+        raise ReadError("orca returned a non-object JSON document")
+    return payload
+
+
+def make_bot_list_runner(
+    orca_cmd: str, timeout: float
+) -> Callable[[], dict[str, Any]]:
+    """Return a runner that invokes ``orca bot list --json``."""
+
+    def run() -> dict[str, Any]:
+        payload = _run_orca_json(orca_cmd, ["bot", "list", "--json"], timeout)
+        if not payload.get("ok"):
+            error = payload.get("error") or {}
+            message = error.get("message") if isinstance(error, dict) else error
+            raise ReadError(f"orca bot list reported an error: {message}")
+        # Tolerate both {result: {bots: [...]}} and a bare {bots: [...]}.
+        result = payload.get("result", payload)
+        if not isinstance(result, dict):
+            raise ReadError("orca bot list returned a non-object result")
+        bots = result.get("bots", [])
+        if not isinstance(bots, list):
+            raise ReadError("orca bot list result.bots must be a list")
+        return result
+
+    return run
+
+
 def make_subprocess_runner(
     orca_cmd: str, timeout: float
 ) -> Callable[[str], dict[str, Any]]:
     """Return a runner that invokes ``orca bot tools`` for one bot."""
 
     def run(bot_name: str) -> dict[str, Any]:
-        cmd = [orca_cmd, "bot", "tools", "--bot", bot_name, "--json"]
-        try:
-            proc = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                timeout=timeout,
-                check=False,
-            )
-        except FileNotFoundError as exc:
-            raise ReadError(f"orca executable not found: {orca_cmd}") from exc
-        except subprocess.TimeoutExpired as exc:
-            raise ReadError(f"timed out after {timeout:g}s") from exc
-        except OSError as exc:
-            raise ReadError(f"could not run orca: {exc}") from exc
-        # ``orca bot tools`` exits non-zero for an unknown bot but still emits
-        # a JSON error document, so parse stdout before judging the exit code.
-        try:
-            payload = json.loads(proc.stdout) if proc.stdout.strip() else None
-        except json.JSONDecodeError as exc:
-            payload = None
-            parse_error: Exception | None = exc
-        else:
-            parse_error = None
-        if not isinstance(payload, dict):
-            detail = (proc.stderr or proc.stdout or "").strip()
-            if proc.returncode != 0:
-                raise ReadError(f"orca exited {proc.returncode}: {detail[:500]}")
-            if parse_error is not None:
-                raise ReadError(f"orca returned invalid JSON: {parse_error}")
-            raise ReadError("orca returned a non-object JSON document")
+        payload = _run_orca_json(
+            orca_cmd, ["bot", "tools", "--bot", bot_name, "--json"], timeout
+        )
         if not payload.get("ok"):
             error = payload.get("error") or {}
             message = error.get("message") if isinstance(error, dict) else error
@@ -1119,8 +1170,6 @@ def make_subprocess_runner(
             ):
                 raise UnknownBotError(str(message))
             raise ReadError(f"orca reported an error: {message}")
-        if proc.returncode != 0:
-            raise ReadError(f"orca exited {proc.returncode}")
         result = payload.get("result")
         if not isinstance(result, dict):
             raise ReadError("orca response has no result object")
@@ -1487,6 +1536,7 @@ def run_check(
     home: Path,
     orca_runner: Callable[[str], dict[str, Any]],
     *,
+    bot_list_runner: Callable[[], dict[str, Any]] | None = None,
     now: datetime | None = None,
 ) -> CheckResult:
     repo = Path(repo).expanduser()
@@ -1497,6 +1547,56 @@ def run_check(
 
     registry = load_registry(repo / "mcp", diag)
     bots = discover_bots(home, diag)
+
+    # Staleness is decided by id set difference against ``orca bot list``,
+    # never by error text from ``orca bot tools``.  A bot list that fails, or
+    # one that returns zero bots while bot homes exist, makes the whole check
+    # inconclusive (exit 2) rather than silently green.
+    stale_bots: dict[str, str] = {}
+    if bots:
+        if bot_list_runner is None:
+            diag.error("bot-list", "bot list runner not configured")
+        else:
+            try:
+                listing = bot_list_runner()
+            except ReadError as exc:
+                diag.error("bot-list", f"bot list failed: {exc}")
+                listing = None
+            except Exception as exc:  # defensive: runner bugs are not silence
+                diag.error("bot-list", f"bot list failed: {type(exc).__name__}: {exc}")
+                listing = None
+            if listing is not None:
+                listed = listing.get("bots", [])
+                listed_ids = {
+                    entry.get("id")
+                    for entry in listed
+                    if isinstance(entry, dict) and isinstance(entry.get("id"), str)
+                }
+                if not listed:
+                    diag.error(
+                        "bot-list",
+                        f"bot list returned 0 bots but {len(bots)} bot home(s) exist "
+                        f"under {home / '.orca' / 'bots'}",
+                    )
+                # Mark stale by id even when the list is empty: the homes are
+                # still known to be stale, and the error above is what makes
+                # the run inconclusive.
+                for bot in bots:
+                    if bot.id is None:
+                        # No id in bot.json: cannot prove it is live.
+                        stale_bots[bot.name] = "bot.json has no id"
+                        diag.warn(
+                            f"orca:{bot.name}",
+                            f"stale bot home (id unknown): {bot.home} has no id "
+                            "in bot.json, so it cannot be matched to orca bot list",
+                        )
+                    elif bot.id not in listed_ids:
+                        stale_bots[bot.name] = f"id {bot.id} not in orca bot list"
+                        diag.warn(
+                            f"orca:{bot.name}",
+                            f"stale bot home: {bot.home} (id {bot.id}) exists but "
+                            "orca bot list does not include that id; ignoring it",
+                        )
 
     bot_tools: dict[str, dict[str, Endpoint]] = {}
     for bot in bots:
@@ -1510,26 +1610,28 @@ def run_check(
 
     bot_reports: list[BotReport] = []
     orca_results: dict[str, dict[str, Any] | None] = {}
-    stale_bots: set[str] = set()
     for bot in bots:
-        try:
-            result = orca_runner(bot.name)
-        except UnknownBotError as exc:
-            # The bot home exists but Orca no longer knows the bot: stale, not
-            # a read failure.  Warn and keep using the remaining bots.
-            diag.warn(
-                f"orca:{bot.name}",
-                f"stale bot home: {bot.home} exists but orca does not know "
-                f"this bot ({exc}); ignoring it",
-            )
-            stale_bots.add(bot.name)
-            result = None
-        except ReadError as exc:
-            diag.error(f"orca:{bot.name}", str(exc))
-            result = None
-        except Exception as exc:  # defensive: a runner bug must not crash check
-            diag.error(f"orca:{bot.name}", f"{type(exc).__name__}: {exc}")
-            result = None
+        result: dict[str, Any] | None = None
+        if bot.name not in stale_bots:
+            try:
+                result = orca_runner(bot.name)
+            except UnknownBotError as exc:
+                # Fallback only: Orca version differences may drop a bot from
+                # ``bot list`` handling but still report it per bot.  The
+                # conclusion is driven by the id set difference above.
+                stale_bots[bot.name] = f"orca bot tools: {exc}"
+                diag.warn(
+                    f"orca:{bot.name}",
+                    f"stale bot home: {bot.home} (id {bot.id or 'unknown'}) is not "
+                    f"known to orca bot tools ({exc}); ignoring it",
+                )
+                result = None
+            except ReadError as exc:
+                diag.error(f"orca:{bot.name}", str(exc))
+                result = None
+            except Exception as exc:  # defensive: a runner bug must not crash check
+                diag.error(f"orca:{bot.name}", f"{type(exc).__name__}: {exc}")
+                result = None
         orca_results[bot.name] = result
         bot_reports.append(
             BotReport(
@@ -1541,6 +1643,8 @@ def run_check(
                 problems=(result or {}).get("problems") or {},
                 orca_ok=result is not None,
                 stale=bot.name in stale_bots,
+                id=bot.id,
+                stale_reason=stale_bots.get(bot.name),
             )
         )
 
@@ -1562,7 +1666,7 @@ def run_check(
         conflicts.extend(bot_conflicts)
 
     groups = aggregate(records)
-    skills = collect_skills(repo, home, bots, stale_bots, diag)
+    skills = collect_skills(repo, home, bots, set(stale_bots), diag)
 
     findings = list(conflicts)
     findings.extend(compare(registry, groups))
@@ -1635,6 +1739,11 @@ def render_text(result: CheckResult) -> str:
         or "none"
     )
     out.append(f"bots: {bot_summary}")
+    for bot in result.bots:
+        if bot.stale:
+            out.append(
+                f"  stale: {bot.name} id={bot.id or 'unknown'} — {bot.stale_reason}"
+            )
     out.append(f"registry: {len(result.registry)} 条  ({result.repo / 'mcp'})")
     out.append("")
 
@@ -1784,6 +1893,8 @@ def result_to_dict(result: CheckResult) -> dict[str, Any]:
                 "home": bot.home,
                 "orca_ok": bot.orca_ok,
                 "stale": bot.stale,
+                "id": bot.id,
+                "stale_reason": bot.stale_reason,
                 "own": bot.own,
                 "inherited": bot.inherited,
                 "problems": bot.problems,
@@ -1940,7 +2051,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     orca_cmd = args.orca or os.environ.get("ORCA_CLI_COMMAND") or "orca"
 
     runner = make_subprocess_runner(orca_cmd, args.timeout)
-    result = run_check(repo, home, runner)
+    bot_list_runner = make_bot_list_runner(orca_cmd, args.timeout)
+    result = run_check(repo, home, runner, bot_list_runner=bot_list_runner)
 
     if args.json:
         print(json.dumps(result_to_dict(result), ensure_ascii=False, indent=2))

@@ -44,6 +44,12 @@ class Fixture:
         self.home.mkdir()
         self.orca: dict[str, dict] = {}
         self.bot_dirs: dict[str, str] = {}
+        # id -> {"name", "agent"} as Orca would report them.  Live bots are
+        # added here; stale_bot() deliberately leaves its bot out.
+        self.bot_list: dict[str, dict] = {}
+        self.bot_list_error: Exception | None = None
+        self.bot_list_empty = False
+        self._next_id = 0
 
     # -- registry ---------------------------------------------------------
     def registry(self, filename: str, body: str) -> Path:
@@ -52,14 +58,29 @@ class Fixture:
         return path
 
     # -- bots -------------------------------------------------------------
-    def bot(self, name: str, agent: str, dirname: str | None = None) -> None:
+    def _new_id(self) -> str:
+        self._next_id += 1
+        return f"00000000-0000-0000-0000-{self._next_id:012d}"
+
+    def bot(
+        self,
+        name: str,
+        agent: str,
+        dirname: str | None = None,
+        *,
+        bot_id: str | None = None,
+    ) -> str:
         dirname = dirname or name.lower().replace(" ", "-")
         self.bot_dirs[name] = dirname
+        bot_id = bot_id or self._new_id()
         bot_home = self.home / ".orca" / "bots" / dirname
         bot_home.mkdir(parents=True)
         (bot_home / "bot.json").write_text(
-            json.dumps({"name": name, "agent": agent}), encoding="utf-8"
+            json.dumps({"id": bot_id, "name": name, "agent": agent}),
+            encoding="utf-8",
         )
+        self.bot_list[bot_id] = {"id": bot_id, "name": name, "agent": agent}
+        return bot_id
 
     def bot_tools(self, bot_name: str, servers: list[dict]) -> None:
         bot_home = self.home / ".orca" / "bots" / self.bot_dirs[bot_name]
@@ -157,16 +178,32 @@ class Fixture:
             raise ash.UnknownBotError(f"No bot named {bot_name}")
         return result
 
+    def bot_list_runner(self):
+        if self.bot_list_error is not None:
+            raise self.bot_list_error
+        bots = [] if self.bot_list_empty else list(self.bot_list.values())
+        return {"bots": bots}
+
     def run(self, *, now=None):
         return ash.run_check(
-            self.repo, self.home, self.runner, now=now
+            self.repo,
+            self.home,
+            self.runner,
+            bot_list_runner=self.bot_list_runner,
+            now=now,
         )
 
-    def stale_bot(self, name: str, agent: str, dirname: str | None = None) -> None:
-        """A bot home that exists but that Orca no longer knows."""
+    def stale_bot(self, name: str, agent: str, dirname: str | None = None) -> str:
+        """A bot home that exists but that Orca no longer lists.
 
-        self.bot(name, agent, dirname)
-        self.orca[name] = None  # runner raises UnknownBotError for None
+        The home is written with an id, but that id is left out of the
+        simulated ``orca bot list`` output, exactly like a deleted bot.
+        """
+
+        bot_id = self.bot(name, agent, dirname)
+        self.bot_list.pop(bot_id, None)
+        self.orca[name] = None  # per-bot fallback also reports it unknown
+        return bot_id
 
 
 class CheckTestCase(unittest.TestCase):
@@ -817,10 +854,116 @@ class StaleBotTest(CheckTestCase):
         def broken(_name):
             raise ash.ReadError("timed out after 30s")
 
-        result = ash.run_check(self.fx.repo, self.fx.home, broken)
+        result = ash.run_check(
+            self.fx.repo,
+            self.fx.home,
+            broken,
+            bot_list_runner=self.fx.bot_list_runner,
+        )
 
         self.assertEqual(result.exit_code, 2)
         self.assertTrue(any(e["source"] == "orca:Pi" for e in result.errors))
+
+    def test_all_bots_stale_is_exit_2_not_false_green(self):
+        # Regression for the fake-green: every bot home is stale, so nothing
+        # gets checked.  A green exit 0 here would be a lie.
+        self.fx.stale_bot("Alpha", "claude")
+        self.fx.stale_bot("Beta", "pi")
+
+        result = self.fx.run()
+
+        self.assertEqual(result.exit_code, 2)
+        self.assertTrue(all(bot.stale for bot in result.bots))
+        self.assertTrue(
+            any(
+                "bot list returned 0 bots" in e["message"] for e in result.errors
+            ),
+            result.errors,
+        )
+        self.assertIn("读取失败", ash.render_text(result))
+
+    def test_bot_list_empty_while_homes_exist_is_exit_2(self):
+        self.fx.bot("Pi", "pi")
+        self.fx.orca_result("Pi")
+        self.fx.bot_list_empty = True
+
+        result = self.fx.run()
+
+        self.assertEqual(result.exit_code, 2)
+        errors = [e for e in result.errors if e["source"] == "bot-list"]
+        self.assertEqual(len(errors), 1)
+        self.assertIn("bot list returned 0 bots", errors[0]["message"])
+
+    def test_bot_list_failure_is_exit_2(self):
+        self.fx.bot("Pi", "pi")
+        self.fx.orca_result("Pi")
+        self.fx.bot_list_error = ash.ReadError("timed out after 30s")
+
+        result = self.fx.run()
+
+        self.assertEqual(result.exit_code, 2)
+        errors = [e for e in result.errors if e["source"] == "bot-list"]
+        self.assertEqual(len(errors), 1)
+        self.assertIn("bot list failed", errors[0]["message"])
+
+    def test_partial_stale_reports_id_and_keeps_checking_live_bots(self):
+        self.fx.bot("Pi", "pi")
+        self.fx.orca_result("Pi")
+        stale_id = self.fx.stale_bot("依赖更新", "codex")
+        self.fx.canonical_skill("visible")
+        self.fx.landed_skill("Pi", "visible", chain=".agents/skills")
+        self.fx.pi_trust(str(self.fx.home / ".orca" / "bots"))
+
+        result = self.fx.run()
+
+        # A live bot still produced a conclusion, so this is not exit 2.
+        self.assertEqual(result.errors, [])
+        self.assertEqual(result.exit_code, 0, result.findings)
+        by_name = {bot.name: bot for bot in result.bots}
+        self.assertTrue(by_name["依赖更新"].stale)
+        self.assertEqual(by_name["依赖更新"].id, stale_id)
+        self.assertIn(stale_id, by_name["依赖更新"].stale_reason)
+        self.assertFalse(by_name["Pi"].stale)
+        warning = next(w for w in result.warnings if "依赖更新" in w["source"])
+        self.assertIn(stale_id, warning["message"])
+        rendered = ash.render_text(result)
+        self.assertIn(stale_id, rendered)
+        payload = ash.result_to_dict(result)
+        stale_bot = next(b for b in payload["bots"] if b["name"] == "依赖更新")
+        self.assertEqual(stale_bot["id"], stale_id)
+        self.assertTrue(stale_bot["stale"])
+
+    def test_bot_home_without_id_is_treated_as_stale(self):
+        self.fx.bot("Pi", "pi")
+        self.fx.orca_result("Pi")
+        # Rewrite bot.json without an id: it cannot be matched to bot list.
+        path = self.fx.bot_home("Pi") / "bot.json"
+        path.write_text(json.dumps({"name": "Pi", "agent": "pi"}), encoding="utf-8")
+
+        result = self.fx.run()
+
+        by_name = {bot.name: bot for bot in result.bots}
+        self.assertTrue(by_name["Pi"].stale)
+        self.assertIn("no id", by_name["Pi"].stale_reason)
+
+    def test_stale_by_id_wins_even_if_bot_tools_succeeds(self):
+        # Orca version skew: bot tools still answers, but bot list omits the
+        # id.  The id set difference is authoritative, and a second live bot
+        # keeps the list non-empty so this is drift, not exit 2.
+        self.fx.bot("Codex", "codex")
+        self.fx.orca_result("Codex")
+        bot_id = self.fx.bot("Pi", "pi")
+        self.fx.orca_result("Pi")
+        self.fx.bot_list.pop(bot_id)
+
+        result = self.fx.run()
+
+        by_name = {bot.name: bot for bot in result.bots}
+        self.assertTrue(by_name["Pi"].stale)
+        self.assertIn(bot_id, by_name["Pi"].stale_reason)
+        self.assertEqual(result.errors, [])
+        # Pi's own tools result is not consulted once it is stale.
+        self.assertFalse(by_name["Pi"].orca_ok)
 
 
 class OrcaRunnerTest(unittest.TestCase):
