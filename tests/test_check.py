@@ -67,6 +67,42 @@ class Fixture:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps({"servers": servers}), encoding="utf-8")
 
+    def bot_home(self, bot_name: str) -> Path:
+        return self.home / ".orca" / "bots" / self.bot_dirs[bot_name]
+
+    # -- skills -----------------------------------------------------------
+    def canonical_skill(self, name: str) -> Path:
+        path = self.repo / "skills" / name / "SKILL.md"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f"# {name}\n", encoding="utf-8")
+        return path
+
+    def landed_skill(self, bot_name: str, name: str, *, chain: str | None = None) -> Path:
+        """Create a skill in a bot home's skills/, optionally linked into chain."""
+
+        landed = self.bot_home(bot_name) / "skills" / name
+        landed.mkdir(parents=True, exist_ok=True)
+        (landed / "SKILL.md").write_text(f"# {name}\n", encoding="utf-8")
+        if chain:
+            chain_dir = self.bot_home(bot_name) / chain
+            chain_dir.mkdir(parents=True, exist_ok=True)
+            link = chain_dir / name
+            if not link.exists():
+                link.symlink_to(landed, target_is_directory=True)
+        return landed
+
+    def owner_skills(self, agent: str, names: list[str]) -> None:
+        root = self.home / (".hermes" if agent == "hermes" else ".codex") / "skills"
+        for name in names:
+            path = root / name
+            path.mkdir(parents=True, exist_ok=True)
+            (path / "SKILL.md").write_text(f"# {name}\n", encoding="utf-8")
+
+    def pi_trust(self, path: str, allowed: bool = True) -> None:
+        target = self.home / ".pi" / "agent" / "trust.json"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(json.dumps({path: allowed}), encoding="utf-8")
+
     def orca_result(
         self,
         bot_name: str,
@@ -91,10 +127,16 @@ class Fixture:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps({"mcpServers": servers}), encoding="utf-8")
 
-    def hermes(self, servers: dict) -> None:
+    def hermes(self, servers: dict, external_dirs: list[str] | None = None) -> None:
         path = self.home / ".hermes" / "config.yaml"
         path.parent.mkdir(parents=True, exist_ok=True)
-        lines = ["mcp_servers:"]
+        lines = []
+        if external_dirs is not None:
+            lines.append("skills:")
+            lines.append("  external_dirs:")
+            for item in external_dirs:
+                lines.append(f"    - {item}")
+        lines.append("mcp_servers:")
         for name, cfg in servers.items():
             lines.append(f"  {name}:")
             for key, value in cfg.items():
@@ -110,12 +152,21 @@ class Fixture:
     def runner(self, bot_name: str):
         if bot_name not in self.orca:
             raise AssertionError(f"unexpected orca call for {bot_name!r}")
-        return self.orca[bot_name]
+        result = self.orca[bot_name]
+        if result is None:
+            raise ash.UnknownBotError(f"No bot named {bot_name}")
+        return result
 
     def run(self, *, now=None):
         return ash.run_check(
             self.repo, self.home, self.runner, now=now
         )
+
+    def stale_bot(self, name: str, agent: str, dirname: str | None = None) -> None:
+        """A bot home that exists but that Orca no longer knows."""
+
+        self.bot(name, agent, dirname)
+        self.orca[name] = None  # runner raises UnknownBotError for None
 
 
 class CheckTestCase(unittest.TestCase):
@@ -579,6 +630,247 @@ class OrcaProblemsTest(CheckTestCase):
         self.assertEqual(len(health), 1)
         self.assertIn("needs a sign-in", health[0].detail)
         self.assertEqual(result.exit_code, 1)
+
+
+class SkillsCheckTest(CheckTestCase):
+    def _setup_claude(self) -> None:
+        self.fx.bot("Claude Code", "claude")
+        self.fx.orca_result("Claude Code")
+
+    def test_canonical_skill_visible_through_bot_home_chain(self):
+        self._setup_claude()
+        self.fx.canonical_skill("shared-skill")
+        self.fx.landed_skill("Claude Code", "shared-skill", chain=".claude/skills")
+
+        result = self.fx.run()
+
+        self.assertEqual(result.exit_code, 0, result.findings)
+        matrix = result.skills.matrix()
+        self.assertIn("shared-skill", matrix)
+        self.assertIn("claude", matrix["shared-skill"])
+        sources = {entry["source"] for entry in matrix["shared-skill"]["claude"]}
+        self.assertEqual(sources, {"bot-home", "bot-home-chain"})
+        # Session visibility must never be claimed from a static scan.
+        for entry in matrix["shared-skill"]["claude"]:
+            self.assertEqual(entry["session"], "unknown")
+
+    def test_canonical_skill_nobody_can_read_is_distribution_failure(self):
+        self._setup_claude()
+        self.fx.canonical_skill("orphan")
+
+        result = self.fx.run()
+
+        failures = [f for f in result.findings if f.kind == "skill_not_distributed"]
+        self.assertEqual([f.name for f in failures], ["orphan"])
+        self.assertEqual(result.exit_code, 1)
+
+    def test_visible_skill_missing_from_canonical_is_unregistered(self):
+        self._setup_claude()
+        self.fx.landed_skill("Claude Code", "local-only", chain=".claude/skills")
+
+        result = self.fx.run()
+
+        unregistered = [f for f in result.findings if f.kind == "skill_unregistered"]
+        self.assertEqual([f.name for f in unregistered], ["local-only"])
+        self.assertEqual(unregistered[0].agents, ("claude",))
+        self.assertEqual(result.exit_code, 1)
+
+    def test_landed_but_missing_from_chain_is_chain_missing(self):
+        self._setup_claude()
+        self.fx.canonical_skill("stranded")
+        self.fx.landed_skill("Claude Code", "stranded")  # no chain link
+
+        result = self.fx.run()
+
+        gaps = [f for f in result.findings if f.kind == "skill_chain_missing"]
+        self.assertEqual([f.name for f in gaps], ["stranded"])
+        # The skill is still on disk but not visible, so it is also a
+        # distribution failure.
+        self.assertTrue(
+            any(f.kind == "skill_not_distributed" and f.name == "stranded" for f in result.findings)
+        )
+        self.assertEqual(result.exit_code, 1)
+
+    def test_broken_symlink_is_reported_as_broken_chain(self):
+        self._setup_claude()
+        self.fx.canonical_skill("ghost")
+        chain = self.fx.bot_home("Claude Code") / ".claude" / "skills"
+        chain.mkdir(parents=True)
+        (chain / "ghost").symlink_to(
+            self.fx.bot_home("Claude Code") / "skills" / "gone"
+        )
+
+        result = self.fx.run()
+
+        views = [v for v in result.skills.views if v.name == "ghost"]
+        self.assertTrue(views)
+        self.assertTrue(all(v.chain == "broken" for v in views))
+        self.assertTrue(
+            any(f.kind == "skill_not_distributed" and f.name == "ghost" for f in result.findings)
+        )
+
+    def test_hermes_external_dirs_make_skills_visible(self):
+        self.fx.bot("Hermes", "hermes")
+        self.fx.orca_result("Hermes")
+        self.fx.canonical_skill("via-external")
+        external = self.fx.root / "external-skills"
+        (external / "via-external").mkdir(parents=True)
+        (external / "via-external" / "SKILL.md").write_text("# x\n", encoding="utf-8")
+        self.fx.hermes({}, external_dirs=[str(external)])
+
+        result = self.fx.run()
+
+        matrix = result.skills.matrix()
+        self.assertIn("via-external", matrix)
+        sources = {entry["source"] for entry in matrix["via-external"]["hermes"]}
+        self.assertEqual(sources, {"external_dirs"})
+        self.assertEqual(result.skills.external_dirs, [str(external)])
+        self.assertEqual(result.exit_code, 0, result.findings)
+
+    def test_pi_chain_counts_only_when_bot_home_is_trusted(self):
+        self.fx.bot("Pi", "pi")
+        self.fx.orca_result("Pi")
+        self.fx.canonical_skill("pi-skill")
+        self.fx.landed_skill("Pi", "pi-skill", chain=".agents/skills")
+
+        untrusted = self.fx.run()
+        self.assertEqual(untrusted.skills.pi_trusted_bots, {"Pi": False})
+        self.assertEqual(
+            [f.name for f in untrusted.findings if f.kind == "skill_not_distributed"],
+            ["pi-skill"],
+        )
+
+        self.fx.pi_trust(str(self.fx.home / ".orca" / "bots"))
+        trusted = self.fx.run()
+        self.assertEqual(trusted.skills.pi_trusted_bots, {"Pi": True})
+        self.assertEqual(trusted.exit_code, 0, trusted.findings)
+        self.assertIn("pi", trusted.skills.matrix()["pi-skill"])
+
+    def test_owner_skills_are_listed_but_not_drift(self):
+        self.fx.bot("Hermes", "hermes")
+        self.fx.orca_result("Hermes")
+        self.fx.owner_skills("hermes", ["local-a", "local-b"])
+
+        result = self.fx.run()
+
+        self.assertEqual(sorted(result.skills.owner_only), ["local-a", "local-b"])
+        self.assertEqual(result.findings, [])
+        self.assertEqual(result.exit_code, 0)
+
+    def test_skills_section_in_json(self):
+        self._setup_claude()
+        self.fx.canonical_skill("json-skill")
+        self.fx.landed_skill("Claude Code", "json-skill", chain=".claude/skills")
+
+        payload = ash.result_to_dict(self.fx.run())
+
+        self.assertIn("skills", payload)
+        self.assertEqual(payload["skills"]["session_visibility"], "unknown")
+        self.assertIn("json-skill", payload["skills"]["matrix"])
+        self.assertIn("json-skill", payload["skills"]["visible_shared"])
+        self.assertEqual(payload["summary"]["skills"], 1)
+
+
+class StaleBotTest(CheckTestCase):
+    def test_stale_bot_home_is_warning_not_exit_2(self):
+        self.fx.bot("Pi", "pi")
+        self.fx.orca_result("Pi")
+        self.fx.stale_bot("依赖更新", "codex")
+
+        result = self.fx.run()
+
+        self.assertEqual(result.exit_code, 0, result.errors)
+        self.assertEqual(result.errors, [])
+        stale_warnings = [w for w in result.warnings if "stale bot home" in w["message"]]
+        self.assertEqual(len(stale_warnings), 1)
+        self.assertIn("依赖更新", stale_warnings[0]["source"])
+        by_name = {bot.name: bot for bot in result.bots}
+        self.assertTrue(by_name["依赖更新"].stale)
+        self.assertFalse(by_name["Pi"].stale)
+        # The live bot still contributes observations.
+        self.assertEqual([b.name for b in result.bots if b.orca_ok], ["Pi"])
+
+    def test_stale_bot_home_does_not_contribute_deployments(self):
+        self.fx.bot("Codex", "codex")
+        self.fx.orca_result("Codex")
+        self.fx.stale_bot("依赖更新", "codex")
+        self.fx.codex(
+            """
+            [mcp_servers.codegraph]
+            command = "/usr/bin/codegraph"
+            """
+        )
+        # A stale home with a landed MCP file must not invent drift.
+        self.fx.bot_tools("依赖更新", [{"name": "stale-only", "url": "http://127.0.0.1:1/mcp"}])
+
+        result = self.fx.run()
+
+        names = {next(iter(group.names)) for group in result.observed}
+        self.assertEqual(names, {"codegraph"})
+        # The stale home's server must not appear anywhere.
+        self.assertNotIn("stale-only", {f.name for f in result.findings})
+        self.assertEqual(result.errors, [])
+
+    def test_genuine_orca_read_error_is_still_exit_2(self):
+        self.fx.bot("Pi", "pi")
+
+        def broken(_name):
+            raise ash.ReadError("timed out after 30s")
+
+        result = ash.run_check(self.fx.repo, self.fx.home, broken)
+
+        self.assertEqual(result.exit_code, 2)
+        self.assertTrue(any(e["source"] == "orca:Pi" for e in result.errors))
+
+
+class OrcaRunnerTest(unittest.TestCase):
+    """The real subprocess runner must classify an unknown bot correctly."""
+
+    def _runner(self, script_body: str, tmp: Path):
+        script = tmp / "fake-orca"
+        script.write_text("#!/bin/sh\n" + script_body, encoding="utf-8")
+        script.chmod(0o755)
+        return ash.make_subprocess_runner(str(script), 5)
+
+    def test_unknown_bot_json_on_nonzero_exit_raises_unknown_bot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            runner = self._runner(
+                'echo \'{"ok":false,"error":{"code":"invalid_argument",'
+                '"message":"No bot named ghost"}}\'\nexit 1\n',
+                tmp_path,
+            )
+            with self.assertRaises(ash.UnknownBotError):
+                runner("ghost")
+
+    def test_other_errors_stay_read_errors(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            runner = self._runner(
+                'echo \'{"ok":false,"error":{"code":"internal","message":"boom"}}\'\n'
+                "exit 1\n",
+                tmp_path,
+            )
+            with self.assertRaises(ash.ReadError) as ctx:
+                runner("ghost")
+            self.assertNotIsInstance(ctx.exception, ash.UnknownBotError)
+
+    def test_non_json_output_on_nonzero_exit_is_read_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            runner = self._runner("echo 'not json'\nexit 3\n", tmp_path)
+            with self.assertRaises(ash.ReadError) as ctx:
+                runner("ghost")
+            self.assertNotIsInstance(ctx.exception, ash.UnknownBotError)
+
+    def test_success_payload_is_returned(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            runner = self._runner(
+                'echo \'{"ok":true,"result":{"own":[],"inherited":[],"problems":{}}}\'\n',
+                tmp_path,
+            )
+            self.assertEqual(runner("Pi"), {"own": [], "inherited": [], "problems": {}})
 
 
 class ReadOnlyTest(CheckTestCase):

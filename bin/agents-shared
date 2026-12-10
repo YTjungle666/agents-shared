@@ -3,7 +3,8 @@
 
 v1 implements the read-only ``check`` subcommand.  It compares the MCP servers
 that are actually configured for every Orca bot on this machine with the
-canonical registry in ``mcp/*.toml`` and reports drift.
+canonical registry in ``mcp/*.toml``, and it reports which skills each agent
+can actually see versus the canonical ``skills/`` directory.
 
 The checker never writes to any agent configuration, never creates symlinks and
 never talks to the network.  Everything it reads is local:
@@ -13,7 +14,10 @@ never talks to the network.  Everything it reads is local:
 * ``~/.orca/bots/*/.orca/bot-tools.json``
 * ``~/.codex/config.toml`` (``[mcp_servers]``)
 * ``~/.pi/agent/mcp.json`` (``mcpServers``)
-* ``~/.hermes/config.yaml`` (``mcp_servers``)
+* ``~/.hermes/config.yaml`` (``mcp_servers``, ``skills.external_dirs``)
+* skills: every bot home's ``skills/``, ``.claude/skills/``, ``.agents/skills/``,
+  ``~/.hermes/skills``, ``~/.pi/agent/settings.json``, ``~/.pi/agent/trust.json``,
+  ``~/.codex/skills``
 
 Exit codes: 0 = no drift, 1 = drift, 2 = a source could not be read.
 """
@@ -39,7 +43,7 @@ except ImportError:  # pragma: no cover - exercised only on a bare interpreter
     yaml = None
 
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 KNOWN_AGENTS = ("claude", "codex", "pi", "hermes")
 URL_TRANSPORTS = ("http", "sse", "ws", "streamable-http")
 ALLOWED_TRANSPORTS = ("stdio",) + URL_TRANSPORTS
@@ -67,6 +71,9 @@ KIND_LABELS = {
     "endpoint_conflict": "endpoint 冲突",
     "health_problem": "健康问题",
     "orca_problem": "Orca 问题",
+    "skill_not_distributed": "技能分发失败",
+    "skill_unregistered": "未登记技能",
+    "skill_chain_missing": "技能链缺失",
 }
 
 
@@ -79,16 +86,28 @@ class ReadError(Exception):
     """A data source could not be read or parsed."""
 
 
+class UnknownBotError(ReadError):
+    """Orca does not know a bot whose home directory still exists.
+
+    This is a stale bot home, not a read failure: the rest of the check can
+    still produce a conclusion, so callers downgrade it to a warning.
+    """
+
+
 @dataclass
 class Diagnostics:
     errors: list[dict[str, str]] = field(default_factory=list)
     warnings: list[dict[str, str]] = field(default_factory=list)
 
     def error(self, source: str, message: str) -> None:
-        self.errors.append({"source": source, "message": message})
+        entry = {"source": source, "message": message}
+        if entry not in self.errors:
+            self.errors.append(entry)
 
     def warn(self, source: str, message: str) -> None:
-        self.warnings.append({"source": source, "message": message})
+        entry = {"source": source, "message": message}
+        if entry not in self.warnings:
+            self.warnings.append(entry)
 
 
 # ---------------------------------------------------------------------------
@@ -398,6 +417,7 @@ class BotReport:
     inherited: list[dict]
     problems: Any
     orca_ok: bool
+    stale: bool = False
 
 
 def discover_bots(home: Path, diag: Diagnostics) -> list[Bot]:
@@ -572,6 +592,487 @@ def read_bot_tools(bot: Bot, diag: Diagnostics) -> dict[str, Endpoint]:
     return out
 
 
+# ---------------------------------------------------------------------------
+# Skills
+# ---------------------------------------------------------------------------
+
+SKILL_SOURCE_LABELS = {
+    "bot-home-chain": "chain",
+    "owner": "owner",
+    "external_dirs": "ext",
+    "pi-settings": "settings",
+}
+# Discovery entry each agent uses inside a bot home.  Hermes has no bot-home
+# entry: it only reads ~/.hermes/skills and skills.external_dirs.
+BOT_HOME_CHAIN_DIRS = {
+    "claude": ".claude/skills",
+    "codex": ".agents/skills",
+    "pi": ".agents/skills",
+}
+SESSION_NOTE = (
+    "会话可见性是启动时快照：这里只判断链/配置层是否可见，"
+    "能否被已运行的会话加载无法离线判定（session=unknown）。"
+)
+
+
+# The bot-home ``skills/`` directory is the landing zone, not a discovery path:
+# Orca must link it into the agent's own skills dir (or Hermes must be pointed
+# at it) before the agent can load it.
+DISCOVERY_SOURCES = {"bot-home-chain", "external_dirs", "pi-settings", "owner"}
+
+
+def skill_is_visible(view: "SkillView") -> bool:
+    return (
+        view.chain == "present"
+        and view.source in DISCOVERY_SOURCES
+        and not view.stale
+    )
+
+
+@dataclass
+class SkillView:
+    """One skill as seen by one agent through one discovery path."""
+
+    name: str
+    agent: str
+    bot: str | None
+    source: str
+    path: str
+    chain: str = "present"  # present | broken
+    session: str = "unknown"  # never "visible": that needs a live session
+    scope: str = "shared"  # shared | owner
+    stale: bool = False
+
+
+@dataclass
+class SkillsReport:
+    canonical: list[str] = field(default_factory=list)
+    views: list[SkillView] = field(default_factory=list)
+    findings: list[Finding] = field(default_factory=list)
+    external_dirs: list[str] = field(default_factory=list)
+    pi_trusted_bots: dict[str, bool] = field(default_factory=dict)
+    owner_only: list[str] = field(default_factory=list)
+
+    def matrix(self) -> dict[str, dict[str, list[dict[str, Any]]]]:
+        matrix: dict[str, dict[str, list[dict[str, Any]]]] = {}
+        for view in self.views:
+            cell = matrix.setdefault(view.name, {}).setdefault(view.agent, [])
+            cell.append(
+                {
+                    "source": view.source,
+                    "bot": view.bot,
+                    "path": view.path,
+                    "chain": view.chain,
+                    "session": view.session,
+                    "scope": view.scope,
+                    "stale": view.stale,
+                }
+            )
+        return matrix
+
+    def visible_names(self, *, include_owner: bool = True) -> set[str]:
+        return {
+            view.name
+            for view in self.views
+            if skill_is_visible(view) and (include_owner or view.scope == "shared")
+        }
+
+
+def _find_skill_dirs(root: Path) -> list[Path]:
+    """Return directories at or below ``root`` that contain a SKILL.md.
+
+    Recursion is needed because Hermes nests skills under category folders.
+    A directory with SKILL.md is not descended into further, and resolved
+    paths are tracked to survive symlink cycles.
+    """
+
+    found: list[Path] = []
+    seen: set[str] = set()
+    stack = [root]
+    while stack:
+        current = stack.pop()
+        try:
+            key = str(current.resolve())
+        except OSError:
+            key = str(current)
+        if key in seen:
+            continue
+        seen.add(key)
+        if (current / "SKILL.md").is_file():
+            found.append(current)
+            continue
+        try:
+            children = sorted(current.iterdir())
+        except OSError:
+            continue
+        for child in children:
+            if child.name.startswith("."):
+                continue
+            if child.is_dir():
+                stack.append(child)
+    return found
+
+
+def _scan_skill_root(
+    root: Path,
+    *,
+    agent: str,
+    bot: str | None,
+    source: str,
+    scope: str,
+    views: list[SkillView],
+    diag: Diagnostics,
+    stale: bool = False,
+) -> None:
+    """Append one view per skill found under ``root``."""
+
+    if not root.is_dir():
+        return
+    try:
+        entries = sorted(root.iterdir())
+    except OSError as exc:
+        diag.error(f"skills:{root}", f"{root}: {exc}")
+        return
+    for entry in entries:
+        if entry.name.startswith("."):
+            continue
+        if entry.is_symlink() and not entry.exists():
+            views.append(
+                SkillView(
+                    name=entry.name,
+                    agent=agent,
+                    bot=bot,
+                    source=source,
+                    path=str(entry),
+                    chain="broken",
+                    scope=scope,
+                    stale=stale,
+                )
+            )
+            continue
+        if not entry.is_dir():
+            continue
+        for skill_dir in _find_skill_dirs(entry):
+            views.append(
+                SkillView(
+                    name=skill_dir.name,
+                    agent=agent,
+                    bot=bot,
+                    source=source,
+                    path=str(skill_dir),
+                    chain="present",
+                    scope=scope,
+                    stale=stale,
+                )
+            )
+
+
+def _read_json_doc(path: Path, source: str, diag: Diagnostics) -> Any | None:
+    text = _read_text(path, source, diag, quiet_missing=True)
+    if text is None:
+        return None
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError as exc:
+        diag.error(source, f"{path}: {exc}")
+        return None
+
+
+def _read_hermes_config(
+    path: Path, diag: Diagnostics
+) -> tuple[list[str], Any]:
+    """Read Hermes config once and return (external_dirs, parsed doc)."""
+
+    text = _read_text(path, "hermes-config", diag)
+    if text is None or yaml is None:
+        return [], None
+    try:
+        doc = yaml.safe_load(text)
+    except yaml.YAMLError as exc:
+        diag.error("hermes-config", f"{path}: {exc}")
+        return [], None
+    return external_dirs_from_doc(doc, path, diag), doc
+
+
+def external_dirs_from_doc(doc: Any, path: Path, diag: Diagnostics) -> list[str]:
+    """Extract ``skills.external_dirs`` from a parsed Hermes config."""
+
+    if not isinstance(doc, dict):
+        return []
+    skills = doc.get("skills")
+    if not isinstance(skills, dict):
+        return []
+    dirs = skills.get("external_dirs") or []
+    if not isinstance(dirs, list):
+        diag.error("hermes-config", f"{path}: skills.external_dirs must be a list")
+        return []
+    out = []
+    for item in dirs:
+        if isinstance(item, str) and item:
+            out.append(item)
+        else:
+            diag.warn("hermes-config", f"{path}: ignoring non-string external_dirs entry")
+    return out
+
+
+def read_pi_settings_skills(path: Path, diag: Diagnostics) -> list[str]:
+    doc = _read_json_doc(path, "pi-settings", diag)
+    if not isinstance(doc, dict):
+        return []
+    skills = doc.get("skills")
+    if skills is None:
+        return []
+    if isinstance(skills, list):
+        out = [s for s in skills if isinstance(s, str) and s]
+        if len(out) != len(skills):
+            diag.warn("pi-settings", f"{path}: ignoring non-string skills entries")
+        return out
+    if isinstance(skills, dict):
+        # Tolerate a mapping of name -> path/config.
+        return [v for v in skills.values() if isinstance(v, str) and v]
+    diag.warn("pi-settings", f"{path}: skills must be a list or mapping")
+    return []
+
+
+def read_pi_trust(path: Path, diag: Diagnostics) -> dict[str, bool]:
+    doc = _read_json_doc(path, "pi-trust", diag)
+    if not isinstance(doc, dict):
+        return {}
+    return {k: bool(v) for k, v in doc.items() if isinstance(k, str)}
+
+
+def _pi_bot_trusted(bot_home: Path, trust: dict[str, bool]) -> bool:
+    try:
+        target = bot_home.resolve()
+    except OSError:
+        target = bot_home
+    for root, allowed in trust.items():
+        if not allowed:
+            continue
+        try:
+            candidate = Path(root).expanduser().resolve()
+        except OSError:
+            candidate = Path(root).expanduser()
+        if target == candidate or candidate in target.parents:
+            return True
+    return False
+
+
+def collect_skills(
+    repo: Path,
+    home: Path,
+    bots: Sequence[Bot],
+    stale_bots: set[str],
+    diag: Diagnostics,
+) -> SkillsReport:
+    report = SkillsReport()
+    canonical_root = repo / "skills"
+    if canonical_root.is_dir():
+        report.canonical = sorted({d.name for d in _find_skill_dirs(canonical_root)})
+    else:
+        diag.warn("skills", f"no canonical skills directory at {canonical_root}; treating as empty")
+
+    hermes_cfg = home / ".hermes" / "config.yaml"
+    # The Hermes config is already read for MCP servers; read external_dirs
+    # from the same document once so a broken file is not reported twice.
+    report.external_dirs, _ = _read_hermes_config(hermes_cfg, diag)
+    pi_settings = home / ".pi" / "agent" / "settings.json"
+    pi_settings_skills = read_pi_settings_skills(pi_settings, diag)
+    pi_trust = read_pi_trust(home / ".pi" / "agent" / "trust.json", diag)
+
+    bot_home_skills: dict[str, set[str]] = {}
+    for bot in bots:
+        stale = bot.name in stale_bots
+        landed_root = bot.home / "skills"
+        _scan_skill_root(
+            landed_root,
+            agent=bot.agent,
+            bot=bot.name,
+            source="bot-home",
+            scope="shared",
+            views=report.views,
+            diag=diag,
+            stale=stale,
+        )
+        bot_home_skills[bot.name] = {d.name for d in _find_skill_dirs(landed_root)}
+
+    for bot in bots:
+        stale = bot.name in stale_bots
+        chain_rel = BOT_HOME_CHAIN_DIRS.get(bot.agent)
+        if chain_rel:
+            _scan_skill_root(
+                bot.home / chain_rel,
+                agent=bot.agent,
+                bot=bot.name,
+                source="bot-home-chain",
+                scope="shared",
+                views=report.views,
+                diag=diag,
+                stale=stale,
+            )
+
+    # Pi: project-level .agents/skills only counts when the bot home is trusted.
+    for bot in bots:
+        if bot.agent != "pi":
+            continue
+        trusted = _pi_bot_trusted(bot.home, pi_trust)
+        report.pi_trusted_bots[bot.name] = trusted
+        if not trusted:
+            # Drop the chain views we just added for this bot: without trust
+            # Pi will not load them.
+            report.views = [
+                v
+                for v in report.views
+                if not (
+                    v.agent == "pi"
+                    and v.bot == bot.name
+                    and v.source == "bot-home-chain"
+                )
+            ]
+            diag.warn(
+                "pi-trust",
+                f"{bot.name}: bot home is not trusted by {home / '.pi' / 'agent' / 'trust.json'}; "
+                ".agents/skills will not be loaded",
+            )
+        for raw in pi_settings_skills:
+            _scan_skill_root(
+                Path(raw).expanduser(),
+                agent="pi",
+                bot=bot.name,
+                source="pi-settings",
+                scope="shared",
+                views=report.views,
+                diag=diag,
+                stale=stale,
+            )
+
+    # Owner-level user skills.
+    for bot in bots:
+        if bot.agent == "codex":
+            _scan_skill_root(
+                home / ".codex" / "skills",
+                agent="codex",
+                bot=None,
+                source="owner",
+                scope="owner",
+                views=report.views,
+                diag=diag,
+            )
+        if bot.agent == "hermes":
+            _scan_skill_root(
+                home / ".hermes" / "skills",
+                agent="hermes",
+                bot=None,
+                source="owner",
+                scope="owner",
+                views=report.views,
+                diag=diag,
+            )
+    # De-duplicate owner scans (one per agent, not per bot).
+    seen_owner: set[tuple[str, str]] = set()
+    unique_views: list[SkillView] = []
+    for view in report.views:
+        key = (view.agent, view.path)
+        if view.source == "owner":
+            if key in seen_owner:
+                continue
+            seen_owner.add(key)
+        unique_views.append(view)
+    report.views = unique_views
+
+    # Hermes external_dirs: map each configured directory to a bot home when
+    # possible so the matrix shows which bot's landing area it points at.
+    bot_by_landing = {str((bot.home / "skills").resolve()): bot.name for bot in bots}
+    for raw in report.external_dirs:
+        path = Path(raw).expanduser()
+        try:
+            resolved = str(path.resolve())
+        except OSError:
+            resolved = str(path)
+        owner_bot = bot_by_landing.get(resolved)
+        _scan_skill_root(
+            path,
+            agent="hermes",
+            bot=owner_bot,
+            source="external_dirs",
+            scope="shared",
+            views=report.views,
+            diag=diag,
+            stale=owner_bot in stale_bots if owner_bot else False,
+        )
+
+    # Chain gaps: a skill landed in a bot home's skills/ but the agent's
+    # discovery dir has no entry for it.
+    for bot in bots:
+        if bot.name in stale_bots:
+            continue
+        chain_rel = BOT_HOME_CHAIN_DIRS.get(bot.agent)
+        if not chain_rel:
+            continue
+        chain_root = bot.home / chain_rel
+        chain_names = {d.name for d in _find_skill_dirs(chain_root)} if chain_root.is_dir() else set()
+        for name in sorted(bot_home_skills.get(bot.name, set()) - chain_names):
+            report.findings.append(
+                Finding(
+                    kind="skill_chain_missing",
+                    name=name,
+                    fingerprint=None,
+                    agents=(bot.agent,),
+                    detail=f"{bot.name}: landed in skills/ but missing from {chain_rel}",
+                )
+            )
+
+    canonical = set(report.canonical)
+
+    shared_visible = {
+        v.name for v in report.views if skill_is_visible(v) and v.scope == "shared"
+    }
+    owner_visible = {
+        v.name for v in report.views if skill_is_visible(v) and v.scope == "owner"
+    }
+
+    # Canonical but nobody can read it -> distribution failure.
+    for name in sorted(canonical - (shared_visible | owner_visible)):
+        report.findings.append(
+            Finding(
+                kind="skill_not_distributed",
+                name=name,
+                fingerprint=None,
+                agents=(),
+                detail="canonical skill is not visible to any agent",
+                scope="canonical",
+            )
+        )
+
+    # Readable shared skill that canonical does not define -> unregistered.
+    for name in sorted(shared_visible - canonical):
+        agents = sorted(
+            {
+                v.agent
+                for v in report.views
+                if v.name == name and skill_is_visible(v) and v.scope == "shared"
+            }
+        )
+        report.findings.append(
+            Finding(
+                kind="skill_unregistered",
+                name=name,
+                fingerprint=None,
+                agents=tuple(agents),
+                detail="skill is visible through a shared path but not in canonical skills/",
+                scope="shared",
+            )
+        )
+
+    # Owner-level skills (e.g. Hermes's own library, Codex's .system bundle)
+    # are deliberately outside the shared scope per README, so they are listed
+    # for visibility but do not count as drift.
+    report.owner_only = sorted(owner_visible - canonical - shared_visible)
+
+    report.findings.sort(key=lambda f: (f.kind, f.name))
+    return report
+
+
 def make_subprocess_runner(
     orca_cmd: str, timeout: float
 ) -> Callable[[str], dict[str, Any]]:
@@ -593,19 +1094,33 @@ def make_subprocess_runner(
             raise ReadError(f"timed out after {timeout:g}s") from exc
         except OSError as exc:
             raise ReadError(f"could not run orca: {exc}") from exc
-        if proc.returncode != 0:
-            detail = (proc.stderr or proc.stdout or "").strip()
-            raise ReadError(f"orca exited {proc.returncode}: {detail[:500]}")
+        # ``orca bot tools`` exits non-zero for an unknown bot but still emits
+        # a JSON error document, so parse stdout before judging the exit code.
         try:
-            payload = json.loads(proc.stdout)
+            payload = json.loads(proc.stdout) if proc.stdout.strip() else None
         except json.JSONDecodeError as exc:
-            raise ReadError(f"orca returned invalid JSON: {exc}") from exc
+            payload = None
+            parse_error: Exception | None = exc
+        else:
+            parse_error = None
         if not isinstance(payload, dict):
+            detail = (proc.stderr or proc.stdout or "").strip()
+            if proc.returncode != 0:
+                raise ReadError(f"orca exited {proc.returncode}: {detail[:500]}")
+            if parse_error is not None:
+                raise ReadError(f"orca returned invalid JSON: {parse_error}")
             raise ReadError("orca returned a non-object JSON document")
         if not payload.get("ok"):
             error = payload.get("error") or {}
             message = error.get("message") if isinstance(error, dict) else error
+            code = error.get("code") if isinstance(error, dict) else None
+            if code == "invalid_argument" and isinstance(message, str) and (
+                "no bot named" in message.lower()
+            ):
+                raise UnknownBotError(str(message))
             raise ReadError(f"orca reported an error: {message}")
+        if proc.returncode != 0:
+            raise ReadError(f"orca exited {proc.returncode}")
         result = payload.get("result")
         if not isinstance(result, dict):
             raise ReadError("orca response has no result object")
@@ -960,6 +1475,7 @@ class CheckResult:
     bots: list[BotReport]
     registry: list[RegistryEntry]
     observed: list[ObservedGroup]
+    skills: SkillsReport
     findings: list[Finding]
     errors: list[dict[str, str]]
     warnings: list[dict[str, str]]
@@ -994,9 +1510,20 @@ def run_check(
 
     bot_reports: list[BotReport] = []
     orca_results: dict[str, dict[str, Any] | None] = {}
+    stale_bots: set[str] = set()
     for bot in bots:
         try:
             result = orca_runner(bot.name)
+        except UnknownBotError as exc:
+            # The bot home exists but Orca no longer knows the bot: stale, not
+            # a read failure.  Warn and keep using the remaining bots.
+            diag.warn(
+                f"orca:{bot.name}",
+                f"stale bot home: {bot.home} exists but orca does not know "
+                f"this bot ({exc}); ignoring it",
+            )
+            stale_bots.add(bot.name)
+            result = None
         except ReadError as exc:
             diag.error(f"orca:{bot.name}", str(exc))
             result = None
@@ -1013,12 +1540,17 @@ def run_check(
                 inherited=list(result.get("inherited") or []) if result else [],
                 problems=(result or {}).get("problems") or {},
                 orca_ok=result is not None,
+                stale=bot.name in stale_bots,
             )
         )
 
     records: list[Record] = []
     conflicts: list[Finding] = []
     for bot in bots:
+        if bot.name in stale_bots:
+            # Stale homes are not live deployment targets; reading their
+            # configs would manufacture drift for a bot Orca does not run.
+            continue
         bot_records, bot_conflicts = collect_records(
             bot,
             orca_results.get(bot.name),
@@ -1030,9 +1562,12 @@ def run_check(
         conflicts.extend(bot_conflicts)
 
     groups = aggregate(records)
+    skills = collect_skills(repo, home, bots, stale_bots, diag)
+
     findings = list(conflicts)
     findings.extend(compare(registry, groups))
     findings.extend(problems_findings(bot_reports))
+    findings.extend(skills.findings)
     findings.sort(key=lambda f: (f.kind, f.name, f.fingerprint or ""))
 
     exit_code = 2 if diag.errors else (1 if findings else 0)
@@ -1043,6 +1578,7 @@ def run_check(
         bots=bot_reports,
         registry=registry,
         observed=groups,
+        skills=skills,
         findings=findings,
         errors=diag.errors,
         warnings=diag.warnings,
@@ -1092,7 +1628,12 @@ def render_text(result: CheckResult) -> str:
     out.append("agents-shared check（只读）")
     out.append(f"repo: {result.repo}")
     out.append(f"home: {result.home}")
-    bot_summary = ", ".join(f"{b.name}({b.agent})" for b in result.bots) or "none"
+    bot_summary = (
+        ", ".join(
+            f"{b.name}({b.agent}{',stale' if b.stale else ''})" for b in result.bots
+        )
+        or "none"
+    )
     out.append(f"bots: {bot_summary}")
     out.append(f"registry: {len(result.registry)} 条  ({result.repo / 'mcp'})")
     out.append("")
@@ -1118,6 +1659,54 @@ def render_text(result: CheckResult) -> str:
     if len(rows) == 1:
         rows.append(["-", "（无）", "-", "-", "-"])
     out.extend(render_table(rows))
+    out.append("")
+
+    out.append(f"skills 可见性矩阵（{len(result.skills.matrix())} 个技能名）")
+    matrix = result.skills.matrix()
+    if matrix:
+        skill_rows: list[list[str]] = [["技能", "agents（来源）"]]
+        for name in sorted(matrix):
+            cells = []
+            for agent in KNOWN_AGENTS:
+                entries = matrix[name].get(agent)
+                if not entries:
+                    continue
+                tags = []
+                for entry in entries:
+                    tag = SKILL_SOURCE_LABELS.get(entry["source"], entry["source"])
+                    if entry["scope"] == "owner":
+                        tag += "/owner"
+                    if entry["chain"] == "broken":
+                        tag += "/BROKEN"
+                    if entry["stale"]:
+                        tag += "/stale"
+                    if entry["bot"]:
+                        tag += f"@{entry['bot']}"
+                    tags.append(tag)
+                cells.append(f"{agent}:" + ",".join(tags))
+            skill_rows.append([name, "  ".join(cells)])
+        out.extend(render_table(skill_rows))
+    else:
+        out.append("  （无可见技能）")
+    out.append(
+        "  canonical: "
+        + (", ".join(result.skills.canonical) if result.skills.canonical else "（空）")
+    )
+    if result.skills.external_dirs:
+        out.append("  hermes external_dirs: " + ", ".join(result.skills.external_dirs))
+    if result.skills.pi_trusted_bots:
+        trusted = [b for b, ok in result.skills.pi_trusted_bots.items() if ok]
+        untrusted = [b for b, ok in result.skills.pi_trusted_bots.items() if not ok]
+        out.append(
+            "  pi trust: "
+            + ("trusted=" + ",".join(trusted) if trusted else "trusted=none")
+            + ("  untrusted=" + ",".join(untrusted) if untrusted else "")
+        )
+    if result.skills.owner_only:
+        out.append(
+            f"  owner-level 技能 {len(result.skills.owner_only)} 个（不纳入共享，仅列出）"
+        )
+    out.append("  " + SESSION_NOTE)
     out.append("")
 
     out.append(f"注册表（{len(result.registry)}）")
@@ -1194,12 +1783,42 @@ def result_to_dict(result: CheckResult) -> dict[str, Any]:
                 "agent": bot.agent,
                 "home": bot.home,
                 "orca_ok": bot.orca_ok,
+                "stale": bot.stale,
                 "own": bot.own,
                 "inherited": bot.inherited,
                 "problems": bot.problems,
             }
             for bot in result.bots
         ],
+        "skills": {
+            "canonical": result.skills.canonical,
+            "external_dirs": result.skills.external_dirs,
+            "pi_trusted_bots": result.skills.pi_trusted_bots,
+            "session_visibility": "unknown",
+            "session_note": SESSION_NOTE,
+            "matrix": result.skills.matrix(),
+            "views": [
+                {
+                    "name": view.name,
+                    "agent": view.agent,
+                    "bot": view.bot,
+                    "source": view.source,
+                    "path": view.path,
+                    "chain": view.chain,
+                    "session": view.session,
+                    "scope": view.scope,
+                    "stale": view.stale,
+                }
+                for view in result.skills.views
+            ],
+            "visible_shared": sorted(
+                {v.name for v in result.skills.views if skill_is_visible(v) and v.scope == "shared"}
+            ),
+            "visible_owner": sorted(
+                {v.name for v in result.skills.views if skill_is_visible(v) and v.scope == "owner"}
+            ),
+            "owner_only": result.skills.owner_only,
+        },
         "registry": [
             {
                 "file": entry.file,
@@ -1253,6 +1872,8 @@ def result_to_dict(result: CheckResult) -> dict[str, Any]:
             "warnings": len(result.warnings),
             "observed": len(result.observed),
             "registry": len(result.registry),
+            "skills": len(result.skills.matrix()),
+            "stale_bots": sum(1 for bot in result.bots if bot.stale),
             "by_kind": summary,
         },
     }
