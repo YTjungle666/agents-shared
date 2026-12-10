@@ -4,7 +4,9 @@
 
 判定：群聊/local 会话里文本带「YT 明确/要求/给出/说/决定」，且**主题属于本轮 AGENTS-V1 评审**的，视为高置信假归属——这些内容来自 agent 的评审发言，不是 YT 的原话。
 
-## 高置信（16 条，建议定向 invalidate）
+## 高置信（9 条唯一 id，建议定向 invalidate）
+
+候选 17 条，按记忆 id 去重后 9 条；其余是同一条事实在不同 chat 标签下的重复。
 
 - `7a7f6336-af07-4fcd-8619-87df3cd083ac` ['source:hermes'] · `f7edfba80bea`
   `/home/ytjungle/Plan/agents-v1-review/REVIEW-hermes.md` 的“要 YT 拍的”部分列出待 YT 拍板事项：共享仓放 home（+GitHub）还是切 `/srv`（文档建议 home）、moderator 谁当（写有“上一轮 YT 说分工由 Codex 定”）、要不要“审核员/记忆管理员”两个 bot。 | Where: /home/ytjungle/Plan/agents-v1-review/REVIEW-hermes.md | Involving: YT（待
