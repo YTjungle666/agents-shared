@@ -1,0 +1,1318 @@
+#!/usr/bin/env python3
+"""agents-shared — shared skills / MCP registry tooling.
+
+v1 implements the read-only ``check`` subcommand.  It compares the MCP servers
+that are actually configured for every Orca bot on this machine with the
+canonical registry in ``mcp/*.toml`` and reports drift.
+
+The checker never writes to any agent configuration, never creates symlinks and
+never talks to the network.  Everything it reads is local:
+
+* ``orca bot tools --bot <name> --json`` (``result.own`` / ``result.inherited``
+  / ``result.problems``)
+* ``~/.orca/bots/*/.orca/bot-tools.json``
+* ``~/.codex/config.toml`` (``[mcp_servers]``)
+* ``~/.pi/agent/mcp.json`` (``mcpServers``)
+* ``~/.hermes/config.yaml`` (``mcp_servers``)
+
+Exit codes: 0 = no drift, 1 = drift, 2 = a source could not be read.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import tomllib
+import unicodedata
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable, Iterable, Sequence
+
+try:  # PyYAML is available on this machine; the checker fails soft without it.
+    import yaml
+except ImportError:  # pragma: no cover - exercised only on a bare interpreter
+    yaml = None
+
+
+SCHEMA_VERSION = 1
+KNOWN_AGENTS = ("claude", "codex", "pi", "hermes")
+URL_TRANSPORTS = ("http", "sse", "ws", "streamable-http")
+ALLOWED_TRANSPORTS = ("stdio",) + URL_TRANSPORTS
+REGISTRY_KEYS = {
+    "name",
+    "transport",
+    "url",
+    "command",
+    "args",
+    "agents",
+    "enabled_tools",
+    "version",
+    "expect_sha256",
+    "risk",
+    "health",
+}
+
+KIND_LABELS = {
+    "unregistered": "未登记",
+    "deployed_unregistered": "已落地未登记",
+    "registered_not_deployed": "只登记未落地",
+    "duplicate_endpoint": "endpoint 重复",
+    "scope_mismatch": "scope 不符",
+    "endpoint_hash_mismatch": "endpoint 哈希不符",
+    "endpoint_conflict": "endpoint 冲突",
+    "health_problem": "健康问题",
+    "orca_problem": "Orca 问题",
+}
+
+
+# ---------------------------------------------------------------------------
+# Errors and diagnostics
+# ---------------------------------------------------------------------------
+
+
+class ReadError(Exception):
+    """A data source could not be read or parsed."""
+
+
+@dataclass
+class Diagnostics:
+    errors: list[dict[str, str]] = field(default_factory=list)
+    warnings: list[dict[str, str]] = field(default_factory=list)
+
+    def error(self, source: str, message: str) -> None:
+        self.errors.append({"source": source, "message": message})
+
+    def warn(self, source: str, message: str) -> None:
+        self.warnings.append({"source": source, "message": message})
+
+
+# ---------------------------------------------------------------------------
+# Endpoints
+# ---------------------------------------------------------------------------
+
+
+def endpoint_fingerprint(
+    url: str | None, command: str | None, args: Sequence[str] = ()
+) -> str | None:
+    """Stable sha256 fingerprint of an endpoint.
+
+    A URL endpoint hashes the URL bytes.  A stdio endpoint hashes the canonical
+    JSON array ``[command, *args]``.  Names are deliberately *not* part of the
+    fingerprint, so the same endpoint registered under two names collides.
+    """
+
+    if url:
+        raw = url
+    elif command:
+        raw = json.dumps(
+            [command, *args], ensure_ascii=False, separators=(",", ":")
+        )
+    else:
+        return None
+    return "sha256:" + hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+@dataclass(frozen=True)
+class Endpoint:
+    transport: str
+    url: str | None = None
+    command: str | None = None
+    args: tuple[str, ...] = ()
+
+    def fingerprint(self) -> str | None:
+        return endpoint_fingerprint(self.url, self.command, self.args)
+
+    def display(self) -> str:
+        if self.url:
+            return self.url
+        if self.command:
+            return " ".join((self.command, *self.args))
+        return ""
+
+
+def endpoint_from_mapping(cfg: Any) -> Endpoint | None:
+    """Build an endpoint from a codex/pi/hermes server mapping."""
+
+    if not isinstance(cfg, dict):
+        return None
+    url = cfg.get("url") or cfg.get("baseUrl") or cfg.get("base_url")
+    command = cfg.get("command")
+    args = cfg.get("args") or ()
+    if isinstance(args, str):
+        args = (args,)
+    if not isinstance(args, (list, tuple)) or any(
+        not isinstance(a, str) for a in args
+    ):
+        raise ValueError("args must be a list of strings")
+    if url is not None and not isinstance(url, str):
+        raise ValueError("url must be a string")
+    if command is not None and not isinstance(command, str):
+        raise ValueError("command must be a string")
+    if url and command:
+        raise ValueError("server defines both url and command")
+    if not url and not command:
+        return None
+    transport = cfg.get("transport")
+    if not isinstance(transport, str) or not transport:
+        transport = "http" if url else "stdio"
+    return Endpoint(transport, url, command, tuple(args))
+
+
+def endpoint_from_orca_entry(entry: Any) -> Endpoint | None:
+    """Build an endpoint from an ``orca bot tools`` own/inherited entry."""
+
+    if not isinstance(entry, dict):
+        return None
+    url = entry.get("url")
+    command = entry.get("command")
+    args = entry.get("args") or ()
+    if isinstance(args, str):
+        args = (args,)
+    if not url and not command:
+        detail = entry.get("detail") or ""
+        if not isinstance(detail, str):
+            return None
+        if detail.startswith(("http://", "https://", "ws://", "wss://")):
+            url = detail
+        elif detail:
+            command = detail
+    if not url and not command:
+        return None
+    return Endpoint(
+        "http" if url else "stdio",
+        url or None,
+        command or None,
+        tuple(args) if isinstance(args, (list, tuple)) else (),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Registry
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class RegistryEntry:
+    file: str
+    name: str
+    transport: str
+    url: str | None
+    command: str | None
+    args: tuple[str, ...]
+    agents: tuple[str, ...]
+    enabled_tools: tuple[str, ...]
+    version: str
+    expect_sha256: str | None
+    risk: str
+    health: Any
+    fingerprint: str
+    matched: bool = False
+
+    def endpoint(self) -> Endpoint:
+        return Endpoint(self.transport, self.url, self.command, self.args)
+
+    def expanded_agents(self) -> tuple[str, ...]:
+        if "all" in self.agents:
+            return KNOWN_AGENTS
+        return tuple(a for a in KNOWN_AGENTS if a in self.agents)
+
+
+def _string_list(value: Any, field_name: str) -> tuple[str, ...]:
+    if not isinstance(value, list) or any(not isinstance(v, str) for v in value):
+        raise ValueError(f"{field_name} must be a list of strings")
+    return tuple(value)
+
+
+def _normalise_sha(value: Any) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError("expect_sha256 must be a string")
+    digest = value.strip()
+    if digest.startswith("sha256:"):
+        digest = digest[len("sha256:") :]
+    digest = digest.lower()
+    if len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+        raise ValueError("expect_sha256 must be a 64-character hex digest")
+    return digest
+
+
+def parse_registry_entry(path: Path, doc: Any, diag: Diagnostics) -> RegistryEntry | None:
+    source = f"registry:{path.name}"
+    if not isinstance(doc, dict):
+        diag.error(source, "file must contain a TOML table")
+        return None
+    try:
+        missing = [
+            key
+            for key in (
+                "name",
+                "transport",
+                "agents",
+                "enabled_tools",
+                "version",
+                "risk",
+            )
+            if key not in doc
+        ]
+        if missing:
+            raise ValueError("missing required field(s): " + ", ".join(missing))
+        name = doc["name"]
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("name must be a non-empty string")
+        transport = doc["transport"]
+        if not isinstance(transport, str) or transport not in ALLOWED_TRANSPORTS:
+            raise ValueError(
+                "transport must be one of: " + ", ".join(ALLOWED_TRANSPORTS)
+            )
+        url = doc.get("url")
+        command = doc.get("command")
+        if url is not None and not isinstance(url, str):
+            raise ValueError("url must be a string")
+        if command is not None and not isinstance(command, str):
+            raise ValueError("command must be a string")
+        if bool(url) == bool(command):
+            raise ValueError("exactly one of url or command is required")
+        if url and transport not in URL_TRANSPORTS:
+            raise ValueError(f"transport {transport!r} requires command, not url")
+        if command and transport != "stdio":
+            raise ValueError(f"transport {transport!r} requires url, not command")
+        args = _string_list(doc.get("args", []), "args")
+        agents = _string_list(doc["agents"], "agents")
+        if not agents:
+            raise ValueError("agents must not be empty")
+        for agent in agents:
+            if agent != "all" and agent not in KNOWN_AGENTS:
+                raise ValueError(f"unknown agent {agent!r}")
+        enabled_tools = _string_list(doc["enabled_tools"], "enabled_tools")
+        version = doc["version"]
+        if not isinstance(version, str) or not version.strip():
+            raise ValueError("version must be a non-empty string")
+        risk = doc["risk"]
+        if not isinstance(risk, str) or not risk.strip():
+            raise ValueError("risk must be a non-empty string")
+        expect_sha = _normalise_sha(doc.get("expect_sha256"))
+        health = doc.get("health")
+    except ValueError as exc:
+        diag.error(source, str(exc))
+        return None
+
+    unknown = sorted(set(doc) - REGISTRY_KEYS)
+    if unknown:
+        diag.warn(source, "unknown field(s) ignored: " + ", ".join(unknown))
+    if path.stem != name:
+        diag.warn(source, f"file name {path.stem!r} does not match name {name!r}")
+
+    fingerprint = endpoint_fingerprint(url, command, args)
+    assert fingerprint is not None
+    if expect_sha is not None and expect_sha != fingerprint.split(":", 1)[1]:
+        diag.warn(
+            source,
+            "expect_sha256 does not match the endpoint declared in this file",
+        )
+
+    return RegistryEntry(
+        file=str(path.name),
+        name=name,
+        transport=transport,
+        url=url or None,
+        command=command or None,
+        args=args,
+        agents=agents,
+        enabled_tools=enabled_tools,
+        version=version,
+        expect_sha256=expect_sha,
+        risk=risk,
+        health=health,
+        fingerprint=fingerprint,
+    )
+
+
+def load_registry(mcp_dir: Path, diag: Diagnostics) -> list[RegistryEntry]:
+    if not mcp_dir.is_dir():
+        # An empty registry is valid (v1 ships with no entries).  A missing
+        # directory is therefore a warning, not a read failure.
+        diag.warn("registry", f"no registry directory at {mcp_dir}; treating as empty")
+        return []
+    entries: list[RegistryEntry] = []
+    for path in sorted(mcp_dir.glob("*.toml")):
+        try:
+            doc = tomllib.loads(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+            diag.error(f"registry:{path.name}", str(exc))
+            continue
+        entry = parse_registry_entry(path, doc, diag)
+        if entry is not None:
+            entries.append(entry)
+    seen: dict[tuple[str, str], str] = {}
+    for entry in entries:
+        key = (entry.name, entry.fingerprint)
+        if key in seen:
+            diag.warn(
+                f"registry:{entry.file}",
+                f"duplicate entry {entry.name!r} (also in {seen[key]})",
+            )
+        else:
+            seen[key] = entry.file
+    return entries
+
+
+# ---------------------------------------------------------------------------
+# Bots and config sources
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class Bot:
+    name: str
+    agent: str
+    home: Path
+    bot_dir: str = ""
+
+
+@dataclass
+class BotReport:
+    name: str
+    agent: str
+    home: str
+    own: list[dict]
+    inherited: list[dict]
+    problems: Any
+    orca_ok: bool
+
+
+def discover_bots(home: Path, diag: Diagnostics) -> list[Bot]:
+    root = home / ".orca" / "bots"
+    if not root.is_dir():
+        diag.warn("bots", f"no bot directory at {root}")
+        return []
+    bots: list[Bot] = []
+    for bot_json in sorted(root.glob("*/bot.json")):
+        source = f"bot:{bot_json.parent.name}"
+        try:
+            doc = json.loads(bot_json.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            diag.error(source, f"{bot_json}: {exc}")
+            continue
+        if not isinstance(doc, dict):
+            diag.error(source, "bot.json must contain an object")
+            continue
+        name = doc.get("name")
+        agent = doc.get("agent")
+        if not isinstance(name, str) or not name:
+            diag.error(source, "bot.json has no name")
+            continue
+        if not isinstance(agent, str) or not agent:
+            diag.error(source, "bot.json has no agent")
+            continue
+        if agent not in KNOWN_AGENTS:
+            diag.warn(source, f"unknown agent {agent!r}")
+        bots.append(Bot(name, agent, bot_json.parent, bot_dir=bot_json.parent.name))
+    names = [b.name for b in bots]
+    for name in sorted({n for n in names if names.count(n) > 1}):
+        diag.warn("bots", f"duplicate bot name {name!r}")
+    return bots
+
+
+def _read_text(
+    path: Path, source: str, diag: Diagnostics, *, quiet_missing: bool = False
+) -> str | None:
+    try:
+        return path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        # A missing per-bot injection file is normal (Orca only writes it for
+        # agents it manages), so callers may opt out of the warning.
+        if not quiet_missing:
+            diag.warn(source, f"not found: {path}")
+        return None
+    except (OSError, UnicodeDecodeError) as exc:
+        diag.error(source, f"{path}: {exc}")
+        return None
+
+
+def read_codex(path: Path, diag: Diagnostics) -> dict[str, Endpoint]:
+    text = _read_text(path, "codex-config", diag)
+    if text is None:
+        return {}
+    try:
+        doc = tomllib.loads(text)
+    except tomllib.TOMLDecodeError as exc:
+        diag.error("codex-config", f"{path}: {exc}")
+        return {}
+    servers = doc.get("mcp_servers")
+    if servers is None:
+        return {}
+    if not isinstance(servers, dict):
+        diag.error("codex-config", f"{path}: [mcp_servers] must be a table")
+        return {}
+    return _endpoints_from_mapping(servers, "codex-config", diag)
+
+
+def read_pi(path: Path, diag: Diagnostics) -> dict[str, Endpoint]:
+    text = _read_text(path, "pi-config", diag)
+    if text is None:
+        return {}
+    try:
+        doc = json.loads(text)
+    except json.JSONDecodeError as exc:
+        diag.error("pi-config", f"{path}: {exc}")
+        return {}
+    if not isinstance(doc, dict):
+        diag.error("pi-config", f"{path}: root must be an object")
+        return {}
+    servers = doc.get("mcpServers")
+    if servers is None:
+        return {}
+    if not isinstance(servers, dict):
+        diag.error("pi-config", f"{path}: mcpServers must be an object")
+        return {}
+    return _endpoints_from_mapping(servers, "pi-config", diag)
+
+
+def read_hermes(path: Path, diag: Diagnostics) -> dict[str, Endpoint]:
+    text = _read_text(path, "hermes-config", diag)
+    if text is None:
+        return {}
+    if yaml is None:
+        diag.error("hermes-config", "PyYAML is not installed")
+        return {}
+    try:
+        doc = yaml.safe_load(text)
+    except yaml.YAMLError as exc:
+        diag.error("hermes-config", f"{path}: {exc}")
+        return {}
+    if doc is None:
+        return {}
+    if not isinstance(doc, dict):
+        diag.error("hermes-config", f"{path}: root must be a mapping")
+        return {}
+    servers = doc.get("mcp_servers")
+    if servers is None:
+        return {}
+    if not isinstance(servers, dict):
+        diag.error("hermes-config", f"{path}: mcp_servers must be a mapping")
+        return {}
+    return _endpoints_from_mapping(servers, "hermes-config", diag)
+
+
+def _endpoints_from_mapping(
+    servers: dict[str, Any], source: str, diag: Diagnostics
+) -> dict[str, Endpoint]:
+    out: dict[str, Endpoint] = {}
+    for name, cfg in servers.items():
+        if not isinstance(name, str):
+            diag.error(source, f"server name {name!r} is not a string")
+            continue
+        try:
+            endpoint = endpoint_from_mapping(cfg)
+        except ValueError as exc:
+            diag.error(source, f"{name}: {exc}")
+            continue
+        if endpoint is None:
+            diag.warn(source, f"{name}: no url or command, skipped")
+            continue
+        out[name] = endpoint
+    return out
+
+
+def read_bot_tools(bot: Bot, diag: Diagnostics) -> dict[str, Endpoint]:
+    path = bot.home / ".orca" / "bot-tools.json"
+    text = _read_text(path, f"bot-tools:{bot.name}", diag, quiet_missing=True)
+    if text is None:
+        return {}
+    try:
+        doc = json.loads(text)
+    except json.JSONDecodeError as exc:
+        diag.error(f"bot-tools:{bot.name}", f"{path}: {exc}")
+        return {}
+    if not isinstance(doc, dict):
+        diag.error(f"bot-tools:{bot.name}", f"{path}: root must be an object")
+        return {}
+    servers = doc.get("servers") or []
+    if not isinstance(servers, list):
+        diag.error(f"bot-tools:{bot.name}", f"{path}: servers must be a list")
+        return {}
+    out: dict[str, Endpoint] = {}
+    for item in servers:
+        if not isinstance(item, dict):
+            diag.error(f"bot-tools:{bot.name}", "server entry must be an object")
+            continue
+        name = item.get("name")
+        if not isinstance(name, str) or not name:
+            diag.error(f"bot-tools:{bot.name}", "server entry has no name")
+            continue
+        try:
+            endpoint = endpoint_from_mapping(item)
+        except ValueError as exc:
+            diag.error(f"bot-tools:{bot.name}", f"{name}: {exc}")
+            continue
+        if endpoint is None:
+            diag.warn(f"bot-tools:{bot.name}", f"{name}: no url or command, skipped")
+            continue
+        out[name] = endpoint
+    return out
+
+
+def make_subprocess_runner(
+    orca_cmd: str, timeout: float
+) -> Callable[[str], dict[str, Any]]:
+    """Return a runner that invokes ``orca bot tools`` for one bot."""
+
+    def run(bot_name: str) -> dict[str, Any]:
+        cmd = [orca_cmd, "bot", "tools", "--bot", bot_name, "--json"]
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
+            )
+        except FileNotFoundError as exc:
+            raise ReadError(f"orca executable not found: {orca_cmd}") from exc
+        except subprocess.TimeoutExpired as exc:
+            raise ReadError(f"timed out after {timeout:g}s") from exc
+        except OSError as exc:
+            raise ReadError(f"could not run orca: {exc}") from exc
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout or "").strip()
+            raise ReadError(f"orca exited {proc.returncode}: {detail[:500]}")
+        try:
+            payload = json.loads(proc.stdout)
+        except json.JSONDecodeError as exc:
+            raise ReadError(f"orca returned invalid JSON: {exc}") from exc
+        if not isinstance(payload, dict):
+            raise ReadError("orca returned a non-object JSON document")
+        if not payload.get("ok"):
+            error = payload.get("error") or {}
+            message = error.get("message") if isinstance(error, dict) else error
+            raise ReadError(f"orca reported an error: {message}")
+        result = payload.get("result")
+        if not isinstance(result, dict):
+            raise ReadError("orca response has no result object")
+        return result
+
+    return run
+
+
+# ---------------------------------------------------------------------------
+# Observations
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class Record:
+    bot: Bot
+    name: str
+    endpoint: Endpoint | None
+    sources: tuple[str, ...]
+    inferred: bool = False
+
+
+@dataclass
+class ObservedGroup:
+    fingerprint: str | None
+    names: set[str] = field(default_factory=set)
+    agents: set[str] = field(default_factory=set)
+    bots: set[str] = field(default_factory=set)
+    sources: set[str] = field(default_factory=set)
+    endpoint: Endpoint | None = None
+    inferred: bool = False
+    matched: bool = False
+
+    def display(self) -> str:
+        return self.endpoint.display() if self.endpoint else ""
+
+
+@dataclass
+class Finding:
+    kind: str
+    name: str
+    fingerprint: str | None
+    agents: tuple[str, ...]
+    detail: str
+    scope: str | None = None
+
+
+PRIORITY = {"bot-tools.json": 3, "codex-config": 2, "pi-config": 2, "hermes-config": 2, "orca-own": 1, "orca-inherited": 0}
+
+
+def collect_records(
+    bot: Bot,
+    orca: dict[str, Any] | None,
+    bot_tools: dict[str, Endpoint],
+    agent_servers: dict[str, dict[str, Endpoint]],
+    diag: Diagnostics,
+) -> tuple[list[Record], list[Finding]]:
+    items: dict[str, list[tuple[int, str, Endpoint | None]]] = {}
+
+    def add(name: str, endpoint: Endpoint | None, source: str) -> None:
+        items.setdefault(name, []).append((PRIORITY.get(source, 0), source, endpoint))
+
+    for name, endpoint in bot_tools.items():
+        add(name, endpoint, "bot-tools.json")
+    for name, endpoint in agent_servers.get(bot.agent, {}).items():
+        add(name, endpoint, f"{bot.agent}-config")
+    if orca:
+        own = orca.get("own") or []
+        if isinstance(own, list):
+            for entry in own:
+                if not isinstance(entry, dict):
+                    continue
+                name = entry.get("name")
+                if not isinstance(name, str) or not name:
+                    continue
+                add(name, endpoint_from_orca_entry(entry), "orca-own")
+        inherited = orca.get("inherited") or []
+        if isinstance(inherited, list):
+            for entry in inherited:
+                if not isinstance(entry, dict):
+                    continue
+                name = entry.get("name")
+                if not isinstance(name, str) or not name:
+                    continue
+                add(name, None, "orca-inherited")
+
+    records: list[Record] = []
+    conflicts: list[Finding] = []
+    for name, entries in items.items():
+        resolved = [(prio, source, ep) for prio, source, ep in entries if ep is not None]
+        chosen = max(resolved, key=lambda item: item[0])[2] if resolved else None
+        distinct = {ep for _, _, ep in resolved}
+        sources = tuple(sorted({source for _, source, _ in entries}))
+        if len(distinct) > 1:
+            rendered = "; ".join(
+                sorted(f"{source}={ep.display()}" for _, source, ep in resolved)
+            )
+            conflicts.append(
+                Finding(
+                    kind="endpoint_conflict",
+                    name=name,
+                    fingerprint=None,
+                    agents=(bot.agent,),
+                    detail=f"{bot.name}: multiple endpoints for one name ({rendered})",
+                )
+            )
+        records.append(Record(bot, name, chosen, sources))
+
+    # Inherited entries from Orca carry a name but no endpoint.  If every known
+    # deployment of that name agrees on exactly one endpoint, attach it so the
+    # fingerprint-based duplicate/scope checks still work.  Mark it inferred.
+    index: dict[str, set[Endpoint]] = {}
+    for record in records:
+        if record.endpoint is not None:
+            index.setdefault(record.name, set()).add(record.endpoint)
+    for record in records:
+        if record.endpoint is not None:
+            continue
+        candidates = index.get(record.name, set())
+        if len(candidates) == 1:
+            record.endpoint = next(iter(candidates))
+            record.inferred = True
+        elif len(candidates) > 1:
+            diag.warn(
+                "orca",
+                f"{bot.name}: inherited {record.name!r} matches several endpoints; left unresolved",
+            )
+    return records, conflicts
+
+
+def aggregate(records: Iterable[Record]) -> list[ObservedGroup]:
+    groups: dict[str, ObservedGroup] = {}
+    for record in records:
+        fingerprint = record.endpoint.fingerprint() if record.endpoint else None
+        key = fingerprint or f"name:{record.name}"
+        group = groups.get(key)
+        if group is None:
+            group = ObservedGroup(fingerprint=fingerprint, endpoint=record.endpoint)
+            groups[key] = group
+        group.names.add(record.name)
+        group.agents.add(record.bot.agent)
+        group.bots.add(record.bot.name)
+        group.sources.update(record.sources)
+        if record.inferred:
+            group.inferred = True
+    return sorted(
+        groups.values(),
+        key=lambda g: (sorted(g.names)[0], g.fingerprint or ""),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Comparison
+# ---------------------------------------------------------------------------
+
+
+def compare(
+    registry: Sequence[RegistryEntry],
+    groups: Sequence[ObservedGroup],
+) -> list[Finding]:
+    findings: list[Finding] = []
+    by_fingerprint: dict[str, list[RegistryEntry]] = {}
+    by_name: dict[str, list[RegistryEntry]] = {}
+    for entry in registry:
+        by_fingerprint.setdefault(entry.fingerprint, []).append(entry)
+        by_name.setdefault(entry.name, []).append(entry)
+
+    # Registry entries that share a fingerprint but use different names are a
+    # duplicate by definition (dedupe is by endpoint, not by name).
+    for fingerprint, entries in sorted(by_fingerprint.items()):
+        names = sorted({e.name for e in entries})
+        if len(names) > 1:
+            findings.append(
+                Finding(
+                    kind="duplicate_endpoint",
+                    name=", ".join(names),
+                    fingerprint=fingerprint,
+                    agents=(),
+                    detail="registry defines the same endpoint under several names: "
+                    + ", ".join(names),
+                    scope="registry",
+                )
+            )
+
+    def mark_matched(entry: RegistryEntry, group: ObservedGroup) -> None:
+        entry.matched = True
+        group.matched = True
+        _compare_scope(entry, group, findings)
+
+    for group in groups:
+        if group.fingerprint:
+            candidates = by_fingerprint.get(group.fingerprint, [])
+            if candidates:
+                chosen = [e for e in candidates if e.name in group.names] or candidates
+                for entry in chosen:
+                    mark_matched(entry, group)
+            elif any(name in by_name for name in group.names):
+                findings.append(
+                    Finding(
+                        kind="deployed_unregistered",
+                        name=", ".join(sorted(group.names)),
+                        fingerprint=group.fingerprint,
+                        agents=tuple(sorted(group.agents)),
+                        detail="the name is registered, but this endpoint fingerprint is not",
+                    )
+                )
+            else:
+                findings.append(
+                    Finding(
+                        kind="unregistered",
+                        name=", ".join(sorted(group.names)),
+                        fingerprint=group.fingerprint,
+                        agents=tuple(sorted(group.agents)),
+                        detail="endpoint is deployed but has no registry entry",
+                    )
+                )
+        else:
+            # Endpoint could not be resolved (e.g. an inherited entry that
+            # matches no other deployment); fall back to matching by name.
+            candidates = [e for name in group.names for e in by_name.get(name, [])]
+            if candidates:
+                for entry in candidates:
+                    mark_matched(entry, group)
+            else:
+                findings.append(
+                    Finding(
+                        kind="unregistered",
+                        name=", ".join(sorted(group.names)),
+                        fingerprint=None,
+                        agents=tuple(sorted(group.agents)),
+                        detail="deployed name has no registry entry (endpoint unknown)",
+                    )
+                )
+
+    for entry in registry:
+        if not entry.matched:
+            findings.append(
+                Finding(
+                    kind="registered_not_deployed",
+                    name=entry.name,
+                    fingerprint=entry.fingerprint,
+                    agents=entry.expanded_agents(),
+                    detail=f"{entry.file} is registered but not deployed",
+                    scope="registry",
+                )
+            )
+
+    # Duplicate endpoints among observations: one fingerprint, several names.
+    for group in groups:
+        if group.fingerprint and len(group.names) > 1:
+            findings.append(
+                Finding(
+                    kind="duplicate_endpoint",
+                    name=", ".join(sorted(group.names)),
+                    fingerprint=group.fingerprint,
+                    agents=tuple(sorted(group.agents)),
+                    detail="the same endpoint is deployed under several names: "
+                    + ", ".join(sorted(group.names)),
+                    scope="observed",
+                )
+            )
+
+    # expect_sha256 pins an endpoint hash.  Report when a registered name is
+    # deployed with a different fingerprint.
+    for entry in registry:
+        if not entry.expect_sha256:
+            continue
+        for group in groups:
+            if entry.name not in group.names or not group.fingerprint:
+                continue
+            actual = group.fingerprint.split(":", 1)[1]
+            if actual != entry.expect_sha256:
+                findings.append(
+                    Finding(
+                        kind="endpoint_hash_mismatch",
+                        name=entry.name,
+                        fingerprint=group.fingerprint,
+                        agents=tuple(sorted(group.agents)),
+                        detail=f"expect_sha256={entry.expect_sha256} actual={actual}",
+                    )
+                )
+    return findings
+
+
+def _compare_scope(
+    entry: RegistryEntry, group: ObservedGroup, findings: list[Finding]
+) -> None:
+    want = set(entry.expanded_agents())
+    got = set(group.agents)
+    if want == got:
+        return
+    missing = sorted(want - got)
+    extra = sorted(got - want)
+    parts = []
+    if missing:
+        parts.append("not deployed on: " + ", ".join(missing))
+    if extra:
+        parts.append("deployed beyond scope on: " + ", ".join(extra))
+    findings.append(
+        Finding(
+            kind="scope_mismatch",
+            name=entry.name,
+            fingerprint=entry.fingerprint,
+            agents=tuple(sorted(got)),
+            detail=f"registry agents={sorted(want)}; " + "; ".join(parts),
+        )
+    )
+
+
+def problems_findings(bots: Sequence[BotReport]) -> list[Finding]:
+    findings: list[Finding] = []
+    for bot in bots:
+        problems = bot.problems
+        if not problems:
+            continue
+        if isinstance(problems, dict):
+            items = problems.items()
+        elif isinstance(problems, list):
+            items = [(str(i), value) for i, value in enumerate(problems)]
+        else:
+            items = [("problems", problems)]
+        for key, value in items:
+            if isinstance(value, str):
+                message = value
+            else:
+                try:
+                    message = json.dumps(value, ensure_ascii=False, sort_keys=True)
+                except (TypeError, ValueError):
+                    message = str(value)
+            findings.append(
+                Finding(
+                    kind="health_problem",
+                    name=str(key),
+                    fingerprint=None,
+                    agents=(bot.agent,),
+                    detail=f"{bot.name}: {message}",
+                )
+            )
+    return findings
+
+
+# ---------------------------------------------------------------------------
+# Check orchestration
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class CheckResult:
+    repo: Path
+    home: Path
+    generated_at: str
+    bots: list[BotReport]
+    registry: list[RegistryEntry]
+    observed: list[ObservedGroup]
+    findings: list[Finding]
+    errors: list[dict[str, str]]
+    warnings: list[dict[str, str]]
+    exit_code: int
+
+
+def run_check(
+    repo: Path,
+    home: Path,
+    orca_runner: Callable[[str], dict[str, Any]],
+    *,
+    now: datetime | None = None,
+) -> CheckResult:
+    repo = Path(repo).expanduser()
+    home = Path(home).expanduser()
+    diag = Diagnostics()
+    generated_at = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    generated_at_text = generated_at.isoformat(timespec="seconds").replace("+00:00", "Z")
+
+    registry = load_registry(repo / "mcp", diag)
+    bots = discover_bots(home, diag)
+
+    bot_tools: dict[str, dict[str, Endpoint]] = {}
+    for bot in bots:
+        bot_tools[bot.name] = read_bot_tools(bot, diag)
+
+    agent_servers = {
+        "codex": read_codex(home / ".codex" / "config.toml", diag),
+        "pi": read_pi(home / ".pi" / "agent" / "mcp.json", diag),
+        "hermes": read_hermes(home / ".hermes" / "config.yaml", diag),
+    }
+
+    bot_reports: list[BotReport] = []
+    orca_results: dict[str, dict[str, Any] | None] = {}
+    for bot in bots:
+        try:
+            result = orca_runner(bot.name)
+        except ReadError as exc:
+            diag.error(f"orca:{bot.name}", str(exc))
+            result = None
+        except Exception as exc:  # defensive: a runner bug must not crash check
+            diag.error(f"orca:{bot.name}", f"{type(exc).__name__}: {exc}")
+            result = None
+        orca_results[bot.name] = result
+        bot_reports.append(
+            BotReport(
+                name=bot.name,
+                agent=bot.agent,
+                home=str(bot.home),
+                own=list(result.get("own") or []) if result else [],
+                inherited=list(result.get("inherited") or []) if result else [],
+                problems=(result or {}).get("problems") or {},
+                orca_ok=result is not None,
+            )
+        )
+
+    records: list[Record] = []
+    conflicts: list[Finding] = []
+    for bot in bots:
+        bot_records, bot_conflicts = collect_records(
+            bot,
+            orca_results.get(bot.name),
+            bot_tools.get(bot.name, {}),
+            agent_servers,
+            diag,
+        )
+        records.extend(bot_records)
+        conflicts.extend(bot_conflicts)
+
+    groups = aggregate(records)
+    findings = list(conflicts)
+    findings.extend(compare(registry, groups))
+    findings.extend(problems_findings(bot_reports))
+    findings.sort(key=lambda f: (f.kind, f.name, f.fingerprint or ""))
+
+    exit_code = 2 if diag.errors else (1 if findings else 0)
+    return CheckResult(
+        repo=repo,
+        home=home,
+        generated_at=generated_at_text,
+        bots=bot_reports,
+        registry=registry,
+        observed=groups,
+        findings=findings,
+        errors=diag.errors,
+        warnings=diag.warnings,
+        exit_code=exit_code,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Output
+# ---------------------------------------------------------------------------
+
+
+def _display_width(text: str) -> int:
+    return sum(
+        2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1 for ch in text
+    )
+
+
+def _pad(text: str, width: int) -> str:
+    return text + " " * max(0, width - _display_width(text))
+
+
+def render_table(rows: Sequence[Sequence[str]]) -> list[str]:
+    if not rows:
+        return []
+    widths = [0] * max(len(row) for row in rows)
+    for row in rows:
+        for index, cell in enumerate(row):
+            widths[index] = max(widths[index], _display_width(cell))
+    lines = []
+    for row in rows:
+        lines.append(
+            "  ".join(_pad(cell, widths[index]) for index, cell in enumerate(row)).rstrip()
+        )
+    return lines
+
+
+def _short_fingerprint(fingerprint: str | None) -> str:
+    if not fingerprint:
+        return "-"
+    digest = fingerprint.split(":", 1)[1]
+    return "sha256:" + digest[:12]
+
+
+def render_text(result: CheckResult) -> str:
+    out: list[str] = []
+    out.append("agents-shared check（只读）")
+    out.append(f"repo: {result.repo}")
+    out.append(f"home: {result.home}")
+    bot_summary = ", ".join(f"{b.name}({b.agent})" for b in result.bots) or "none"
+    out.append(f"bots: {bot_summary}")
+    out.append(f"registry: {len(result.registry)} 条  ({result.repo / 'mcp'})")
+    out.append("")
+
+    out.append(f"实际端点（{len(result.observed)}）")
+    rows: list[list[str]] = [["状态", "名称", "agents", "endpoint", "来源"]]
+    for group in result.observed:
+        if group.matched:
+            status = "ok"
+        elif group.fingerprint:
+            status = "drift"
+        else:
+            status = "unknown"
+        rows.append(
+            [
+                status,
+                ", ".join(sorted(group.names)),
+                ", ".join(sorted(group.agents)),
+                group.display() or "-",
+                ", ".join(sorted(group.sources)),
+            ]
+        )
+    if len(rows) == 1:
+        rows.append(["-", "（无）", "-", "-", "-"])
+    out.extend(render_table(rows))
+    out.append("")
+
+    out.append(f"注册表（{len(result.registry)}）")
+    reg_rows: list[list[str]] = [["状态", "名称", "agents", "endpoint", "version", "risk"]]
+    for entry in result.registry:
+        reg_rows.append(
+            [
+                "deployed" if entry.matched else "missing",
+                entry.name,
+                ", ".join(entry.agents),
+                entry.endpoint().display(),
+                entry.version,
+                entry.risk,
+            ]
+        )
+    if len(reg_rows) == 1:
+        reg_rows.append(["-", "（空注册表）", "-", "-", "-", "-"])
+    out.extend(render_table(reg_rows))
+    out.append("")
+
+    out.append(f"漂移（{len(result.findings)}）")
+    if result.findings:
+        for finding in result.findings:
+            label = KIND_LABELS.get(finding.kind, finding.kind)
+            parts = [f"[{label}]", f"name={finding.name}"]
+            if finding.fingerprint:
+                parts.append(f"endpoint={_short_fingerprint(finding.fingerprint)}")
+            if finding.agents:
+                parts.append("agents=" + ",".join(finding.agents))
+            parts.append("— " + finding.detail)
+            out.append("  " + " ".join(parts))
+    else:
+        out.append("  （无）")
+    out.append("")
+
+    if result.errors:
+        out.append(f"读取失败（{len(result.errors)}）")
+        for error in result.errors:
+            out.append(f"  [{error['source']}] {error['message']}")
+        out.append("")
+    if result.warnings:
+        out.append(f"警告（{len(result.warnings)}）")
+        for warning in result.warnings:
+            out.append(f"  [{warning['source']}] {warning['message']}")
+        out.append("")
+
+    if result.errors:
+        out.append(
+            f"结论：读取失败 {len(result.errors)} 项，无法完整判定（exit {result.exit_code}）"
+        )
+    elif result.findings:
+        out.append(
+            f"结论：发现 {len(result.findings)} 项漂移（exit {result.exit_code}）"
+        )
+    else:
+        out.append(f"结论：无漂移（exit {result.exit_code}）")
+    return "\n".join(out)
+
+
+def result_to_dict(result: CheckResult) -> dict[str, Any]:
+    summary: dict[str, int] = {}
+    for finding in result.findings:
+        summary[finding.kind] = summary.get(finding.kind, 0) + 1
+    return {
+        "schema": SCHEMA_VERSION,
+        "generated_at": result.generated_at,
+        "read_only": True,
+        "repo": str(result.repo),
+        "home": str(result.home),
+        "exit_code": result.exit_code,
+        "bots": [
+            {
+                "name": bot.name,
+                "agent": bot.agent,
+                "home": bot.home,
+                "orca_ok": bot.orca_ok,
+                "own": bot.own,
+                "inherited": bot.inherited,
+                "problems": bot.problems,
+            }
+            for bot in result.bots
+        ],
+        "registry": [
+            {
+                "file": entry.file,
+                "name": entry.name,
+                "transport": entry.transport,
+                "url": entry.url,
+                "command": entry.command,
+                "args": list(entry.args),
+                "agents": list(entry.agents),
+                "enabled_tools": list(entry.enabled_tools),
+                "version": entry.version,
+                "expect_sha256": entry.expect_sha256,
+                "risk": entry.risk,
+                "health": entry.health,
+                "fingerprint": entry.fingerprint,
+                "matched": entry.matched,
+            }
+            for entry in result.registry
+        ],
+        "observed": [
+            {
+                "fingerprint": group.fingerprint,
+                "names": sorted(group.names),
+                "agents": sorted(group.agents),
+                "bots": sorted(group.bots),
+                "sources": sorted(group.sources),
+                "endpoint": group.display(),
+                "transport": group.endpoint.transport if group.endpoint else None,
+                "inferred": group.inferred,
+                "matched": group.matched,
+            }
+            for group in result.observed
+        ],
+        "findings": [
+            {
+                "kind": finding.kind,
+                "label": KIND_LABELS.get(finding.kind, finding.kind),
+                "name": finding.name,
+                "fingerprint": finding.fingerprint,
+                "agents": list(finding.agents),
+                "detail": finding.detail,
+                "scope": finding.scope,
+            }
+            for finding in result.findings
+        ],
+        "errors": result.errors,
+        "warnings": result.warnings,
+        "summary": {
+            "findings": len(result.findings),
+            "errors": len(result.errors),
+            "warnings": len(result.warnings),
+            "observed": len(result.observed),
+            "registry": len(result.registry),
+            "by_kind": summary,
+        },
+    }
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+
+def default_repo_root() -> Path:
+    return Path(__file__).resolve().parent.parent
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="agents-shared",
+        description="共享 skills / MCP 注册表的只读检查工具。",
+    )
+    sub = parser.add_subparsers(dest="command", metavar="<command>")
+    check = sub.add_parser(
+        "check",
+        help="对比实际 MCP 配置与 mcp/*.toml，报告漂移（只读）",
+        description="只读检查：绝不写入任何 agent 配置，也不联网。",
+    )
+    check.add_argument(
+        "--json", action="store_true", help="输出机器可读 JSON"
+    )
+    check.add_argument(
+        "--repo",
+        type=Path,
+        default=None,
+        help="仓库根目录（默认：本脚本所在仓库）",
+    )
+    check.add_argument(
+        "--home",
+        type=Path,
+        default=None,
+        help="用户 home（默认：$HOME；测试时可指向 fixture）",
+    )
+    check.add_argument(
+        "--orca",
+        default=None,
+        help="orca 可执行文件（默认：$ORCA_CLI_COMMAND 或 orca）",
+    )
+    check.add_argument(
+        "--timeout",
+        type=float,
+        default=30.0,
+        help="单次 orca 调用的超时秒数（默认 30）",
+    )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.command != "check":
+        parser.print_help()
+        return 2
+
+    repo = args.repo or default_repo_root()
+    home = args.home or Path(os.environ.get("HOME", "~")).expanduser()
+    orca_cmd = args.orca or os.environ.get("ORCA_CLI_COMMAND") or "orca"
+
+    runner = make_subprocess_runner(orca_cmd, args.timeout)
+    result = run_check(repo, home, runner)
+
+    if args.json:
+        print(json.dumps(result_to_dict(result), ensure_ascii=False, indent=2))
+    else:
+        print(render_text(result))
+    return result.exit_code
+
+
+if __name__ == "__main__":
+    sys.exit(main())
