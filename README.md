@@ -50,13 +50,14 @@ canary 通过前不 `apply`。
 
 ### `agents-shared check`
 
-只读检查：汇总本机每个 Orca bot 的 MCP 实际配置，与 `mcp/*.toml` 注册表对比，报告漂移。
+只读检查：汇总本机每个 Orca bot 的 MCP 与 skills 实际状态，与 `mcp/*.toml` 注册表和
+canonical `skills/` 对比，报告漂移。
 **不写入** `~/.codex/config.toml`、`~/.pi/agent/mcp.json`、`~/.hermes/config.yaml`、`~/.claude.json`
 或任何 bot 配置，不建软链，不联网。
 
 ```sh
 bin/agents-shared check           # 人类可读表格 + 结论
-bin/agents-shared check --json    # 机器可读 JSON（含 summary / findings / observed / registry）
+bin/agents-shared check --json    # 机器可读 JSON（summary / findings / observed / registry / skills）
 ```
 
 可选参数：
@@ -73,13 +74,31 @@ bin/agents-shared check --json    # 机器可读 JSON（含 summary / findings /
 
 #### 数据源
 
+- `orca bot list --json` 的 `result.bots[].id`（判 stale 的权威来源）；
 - 对每个 bot 运行 `orca bot tools --bot "<name>" --json`，读 `result.own` / `result.inherited` / `result.problems`；
 - `~/.orca/bots/*/.orca/bot-tools.json`；
 - `~/.codex/config.toml` 的 `[mcp_servers]`；
 - `~/.pi/agent/mcp.json` 的 `mcpServers`；
-- `~/.hermes/config.yaml` 的 `mcp_servers`。
+- `~/.hermes/config.yaml` 的 `mcp_servers` 与 `skills.external_dirs`；
+- skills：每个 bot home 的 `skills/`、`.claude/skills/`、`.agents/skills/`，`~/.hermes/skills`，
+  `~/.pi/agent/settings.json` 的 `skills`，`~/.pi/agent/trust.json`，`~/.codex/skills`。
 
 bot 列表来自 `~/.orca/bots/*/bot.json`。缺失的配置文件只记为警告，不升级为读取失败。
+
+**stale bot home 判定**（定稿：按 id 集合差，不靠报错文本）：
+
+1. 先调 `orca bot list --json`，取 `result.bots[].id`（也兼容裸 `{bots: [...]}`）；
+2. 与 `~/.orca/bots/*/bot.json` 的 `id` 做集合差；差集里的 bot home 记为
+   **stale bot home**，警告里带 `id`，跳过该 bot（不读它的配置、不算它的部署），
+   用其余 bot 继续出结论；
+3. 单个 bot 仍以 `orca bot tools` 的 `No bot named` 报错作兜底（Orca 版本差异），
+   但结论以 id 差集为准。
+
+以下情况判定为 **exit 2**（结论不完整，避免假绿）：
+
+- `orca bot list` 调用或解析失败 → `bot list failed`；
+- `bot list` 成功但返回 0 个 bot，而 `~/.orca/bots` 下仍有 `bot.json`
+  → `bot list returned 0 bots`。否则全部 bot 被当 stale 跳过、什么都没检查却给绿灯。
 
 #### 漂移类型
 
@@ -95,6 +114,22 @@ bot 列表来自 `~/.orca/bots/*/bot.json`。缺失的配置文件只记为警�
 | endpoint 哈希不符 `endpoint_hash_mismatch` | 实际指纹与注册表 `expect_sha256` 不一致 |
 | endpoint 冲突 `endpoint_conflict` | 同一名字在不同配置源里指向不同 endpoint |
 | 健康问题 `health_problem` | `orca bot tools` 的 `result.problems` 非空 |
+| 技能分发失败 `skill_not_distributed` | canonical 里有，但没有任何 agent 通过发现路径读到 |
+| 未登记技能 `skill_unregistered` | 通过共享路径能读到，但 canonical `skills/` 里没有 |
+| 技能链缺失 `skill_chain_missing` | 技能落在 bot home 的 `skills/`，但没链进该 agent 的发现目录 |
+
+#### skills 可见性
+
+输出 `skills.matrix`：技能名 → 每个 agent 的可见条目，条目带来源
+（`bot-home` 落地区、`bot-home-chain` 链、`external_dirs`、`pi-settings`、`owner` 用户级）、
+`chain`（`present` / `broken`）、`scope`（`shared` / `owner`）与 `stale`。
+
+- `bot-home` 只是落地区，**不算可见**；必须经 `.claude/skills`、`.agents/skills`（Pi 还需 bot home 受信）、
+  `external_dirs` 等发现路径才算可见。
+- owner 级技能（Hermes 自有库、Codex `.system`）按 README 不纳入共享，只在 `skills.owner_only`
+  列出数量，不计入漂移。
+- **会话可见性无法离线判定**：技能是启动时快照，文件落盘、链已建 ≠ 已运行的会话能加载。
+  报告里只区分「链/配置层在」和「会话能看到」，后者一律标 `session=unknown`，不假装能测。
 
 #### 注册表格式
 
@@ -134,5 +169,8 @@ risk = "low"
 python3 -m unittest discover -s tests
 ```
 
-覆盖空注册表、endpoint 重复、scope 不符、配置读取失败，以及只读性（跑前后文件字节不变）。
+覆盖空注册表、endpoint 重复、scope 不符、配置读取失败、注册表冲突/重复（exit 2）、
+skills 可见性矩阵（链、external_dirs、Pi 信任、owner 级、分发失败/未登记/链缺失）、
+stale bot home（部分 stale 带 id 且继续检查；全 stale / bot list 失败 / 空列表 → exit 2），
+以及只读性（跑前后文件字节不变）。
 测试全部在临时目录里构造 fixture，不联网、不读真实 home。
